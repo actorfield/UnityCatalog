@@ -9,7 +9,8 @@
 
 //! A storage location a caller names is checked when it is set: it must not
 //! overlap another securable's data, and the caller needs a privilege on the
-//! external location that covers it, unless they are the metastore admin.
+//! external location that covers it, the metastore admin included. External
+//! locations themselves, and path credentials, are checked to the same end.
 
 mod common;
 use axum::http::StatusCode;
@@ -220,18 +221,53 @@ async fn a_location_may_not_overlap_another_securable() {
 }
 
 #[tokio::test]
-async fn a_location_may_not_contain_an_external_location() {
+async fn a_location_may_not_claim_a_storage_roots_managed_area() {
+    // Managed tables are created at <root>/schemas/<schema id>/tables/<id>,
+    // and schema ids are readable, so an external table there would cover
+    // tables not created yet.
     let rbac = setup().await;
-    rbac.call(
-        ADMIN,
-        "POST",
-        &format!("{UC}/external-locations"),
-        Some(json!({"name": "org-b", "url": "s3://bkt/org-b/", "credential_name": "cred"})),
-    )
-    .await;
     grant_on_root(&rbac, Privilege::CreateExternalTable).await;
-    let r = create_table(&rbac, MEMBER, "t", "s3://bkt").await;
-    assert_denied(&r, "contains external location");
+    let s = schema::get_by_full_name(&rbac.pool, "c", "s")
+        .await
+        .unwrap();
+    for (i, loc) in [
+        format!("s3://bkt/c/schemas/{}", s.id),
+        format!("s3://bkt/c/schemas/{}/tables/future", s.id),
+        "s3://bkt/c/schemas".to_string(),
+        "s3://bkt/c".to_string(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = create_table(&rbac, MEMBER, &format!("t{i}"), loc).await;
+        assert_denied(&r, "overlaps the location of an existing catalog");
+    }
+    // Beside the managed area is fine.
+    let (s, b) = create_table(&rbac, MEMBER, "ok", "s3://bkt/c/u_x/t").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+#[tokio::test]
+async fn external_locations_may_not_nest() {
+    // Nor may a securable contain one (checked too, for locations that
+    // predate this rule).
+    let rbac = setup().await;
+    let (s, b) = rbac
+        .call(
+            ADMIN,
+            "POST",
+            &format!("{UC}/external-locations"),
+            Some(json!({"name": "org-b", "url": "s3://bkt/x/org-b/", "credential_name": "cred"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(
+        b["message"]
+            .as_str()
+            .unwrap()
+            .contains("overlaps external location 'root'"),
+        "{b}"
+    );
 }
 
 // ── Coverage is matched on path segments ─────────────────────────────────────
@@ -311,32 +347,63 @@ async fn schema_storage_root_needs_create_managed_storage() {
 }
 
 #[tokio::test]
-async fn admin_sets_a_catalog_root_before_its_external_location_exists() {
-    // A deployment may create a catalog before the external location covering
-    // its root.
+async fn a_catalog_root_needs_its_external_location_first_even_for_the_admin() {
     let rbac = RbacApp::new().await;
-    let (s, b) = rbac
+    let catalog = json!({"name": "org", "storage_root": "s3://bkt/org/"});
+    let r = rbac
         .call(
             ADMIN,
             "POST",
             &format!("{UC}/catalogs"),
-            Some(json!({"name": "org", "storage_root": "s3://bkt/org/"})),
+            Some(catalog.clone()),
         )
+        .await;
+    assert_denied(&r, "not under any external location");
+
+    rbac.call(
+        ADMIN,
+        "POST",
+        &format!("{UC}/credentials"),
+        Some(json!({"name": "cred", "purpose": "AWS_IAM_ROLE",
+                    "aws_iam_role": {"role_arn": "arn:aws:iam::1:role/r"}})),
+    )
+    .await;
+    rbac.call(
+        ADMIN,
+        "POST",
+        &format!("{UC}/external-locations"),
+        Some(json!({"name": "root", "url": "s3://bkt/", "credential_name": "cred"})),
+    )
+    .await;
+    // The admin created the location, so owns it.
+    let (s, b) = rbac
+        .call(ADMIN, "POST", &format!("{UC}/catalogs"), Some(catalog))
         .await;
     assert_eq!(s, StatusCode::OK, "{b}");
 }
 
 #[tokio::test]
-async fn another_metastore_admin_registers_volumes_without_a_grant() {
-    // One metastore admin creates the external location; another, not its
-    // owner, registers volumes under it.
+async fn another_metastore_admin_needs_the_grant_like_anyone() {
+    // One admin creates the external location; another, not its owner,
+    // registers volumes under it only once granted CREATE_EXTERNAL_VOLUME.
     let rbac = setup().await;
     let operator = rbac.user_id("second-admin").await;
     rbac.authorizer
         .grant(operator, rbac.metastore_id, Privilege::Owner)
         .await
         .unwrap();
-    let (s, b) = create_volume(&rbac, "second-admin", "v", "MANAGED", "s3://bkt/c/s/v").await;
+    let create = || create_volume(&rbac, "second-admin", "v", "MANAGED", "s3://bkt/c/s/v");
+    let r = create().await;
+    assert_denied(&r, "CREATE_EXTERNAL_VOLUME on external location 'root'");
+
+    let loc = external_location::get_by_name(&rbac.pool, "root")
+        .await
+        .unwrap();
+    rbac.authorizer
+        .grant(operator, loc.id, Privilege::CreateExternalVolume)
+        .await
+        .unwrap();
+    let (s, b) = create().await;
     assert_eq!(s, StatusCode::OK, "{b}");
 }
 
@@ -391,4 +458,231 @@ async fn dot_segments_and_empty_segments_are_refused() {
         let (s, b) = create_table(&rbac, MEMBER, &format!("t{i}"), loc).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{loc}: {b}");
     }
+}
+
+// ── External locations ───────────────────────────────────────────────────────
+
+/// MEMBER may create external locations with a second credential, `cred2`,
+/// and owns `mine` at `s3://other/m`.
+async fn member_with_own_location(rbac: &RbacApp) {
+    rbac.call(
+        ADMIN,
+        "POST",
+        &format!("{UC}/credentials"),
+        Some(json!({"name": "cred2", "purpose": "AWS_IAM_ROLE",
+                    "aws_iam_role": {"role_arn": "arn:aws:iam::1:role/r2"}})),
+    )
+    .await;
+    let member = rbac.user_id(MEMBER).await;
+    let cred2 = uc_db::repos::credential::get_by_name(&rbac.pool, "cred2")
+        .await
+        .unwrap();
+    for securable in [rbac.metastore_id, cred2.id] {
+        rbac.authorizer
+            .grant(member, securable, Privilege::CreateExternalLocation)
+            .await
+            .unwrap();
+    }
+    let (s, b) = rbac
+        .call(
+            MEMBER,
+            "POST",
+            &format!("{UC}/external-locations"),
+            Some(json!({"name": "mine", "url": "s3://other/m", "credential_name": "cred2"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+async fn patch_location(rbac: &RbacApp, sub: &str, name: &str, body: Value) -> (StatusCode, Value) {
+    rbac.call(
+        sub,
+        "PATCH",
+        &format!("{UC}/external-locations/{name}"),
+        Some(body),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_external_location_url_is_validated() {
+    let rbac = setup().await;
+    let (s, b) = rbac
+        .call(
+            ADMIN,
+            "POST",
+            &format!("{UC}/external-locations"),
+            Some(json!({"name": "bad", "url": "s3://o/a/../b", "credential_name": "cred"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    member_with_own_location(&rbac).await;
+    let (s, b) = patch_location(&rbac, MEMBER, "mine", json!({"url": "s3://other/m%2F.."})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+}
+
+#[tokio::test]
+async fn a_location_owner_may_not_move_it_over_other_data() {
+    let rbac = setup().await;
+    member_with_own_location(&rbac).await;
+    // Over another location.
+    let (s, b) = patch_location(&rbac, MEMBER, "mine", json!({"url": "s3://bkt/c"})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(
+        b["message"]
+            .as_str()
+            .unwrap()
+            .contains("overlaps external location 'root'"),
+        "{b}"
+    );
+    // Somewhere free is fine.
+    let (s, b) = patch_location(&rbac, MEMBER, "mine", json!({"url": "s3://other/n"})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+#[tokio::test]
+async fn a_location_in_use_keeps_its_url() {
+    let rbac = setup().await;
+    let (s, b) = patch_location(&rbac, ADMIN, "root", json!({"url": "s3://bkt2/"})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(
+        b["message"].as_str().unwrap().contains("current url"),
+        "{b}"
+    );
+}
+
+#[tokio::test]
+async fn swapping_the_credential_needs_a_privilege_on_it() {
+    let rbac = setup().await;
+    member_with_own_location(&rbac).await;
+    let (s, b) = patch_location(&rbac, MEMBER, "mine", json!({"credential_name": "cred"})).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    // Its own credential again is no change.
+    let (s, b) = patch_location(&rbac, MEMBER, "mine", json!({"credential_name": "cred2"})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+// ── Path credentials ─────────────────────────────────────────────────────────
+
+async fn path_creds(rbac: &RbacApp, sub: &str, url: &str, op: &str) -> (StatusCode, Value) {
+    rbac.call(
+        sub,
+        "POST",
+        &format!("{UC}/temporary-path-credentials"),
+        Some(json!({"url": url, "operation": op})),
+    )
+    .await
+}
+
+/// Authorization passed; vending itself fails in tests (no STS).
+fn assert_authorized(r: &(StatusCode, Value)) {
+    assert_ne!(r.0, StatusCode::FORBIDDEN, "{}", r.1);
+    assert_ne!(r.0, StatusCode::BAD_REQUEST, "{}", r.1);
+}
+
+#[tokio::test]
+async fn path_credentials_answer_to_the_securable_at_the_path() {
+    let rbac = setup().await;
+    // ADMIN's table in ADMIN's schema `c.a`; MEMBER holds READ_FILES and
+    // WRITE_FILES on the location.
+    let ok = |(s, b): (StatusCode, Value)| assert_eq!(s, StatusCode::OK, "{b}");
+    ok(rbac
+        .call(
+            ADMIN,
+            "POST",
+            &format!("{UC}/schemas"),
+            Some(json!({"name": "a", "catalog_name": "c"})),
+        )
+        .await);
+    ok(rbac
+        .call(
+            ADMIN,
+            "POST",
+            &format!("{UC}/tables"),
+            Some(json!({
+                "name": "t", "catalog_name": "c", "schema_name": "a",
+                "table_type": "EXTERNAL", "data_source_format": "DELTA",
+                "storage_location": "s3://bkt/data/t", "columns": [],
+            })),
+        )
+        .await);
+    grant_on_root(&rbac, Privilege::ReadFiles).await;
+    grant_on_root(&rbac, Privilege::WriteFiles).await;
+
+    for url in ["s3://bkt/data/t", "s3://bkt/data/t/part-0.parquet"] {
+        let r = path_creds(&rbac, MEMBER, url, "READ").await;
+        assert_denied(&r, "SELECT on the table");
+    }
+    let r = path_creds(&rbac, MEMBER, "s3://bkt/data/t", "READ_WRITE").await;
+    assert_denied(&r, "MODIFY on the table");
+    // A parent of the table.
+    let r = path_creds(&rbac, MEMBER, "s3://bkt/data", "READ").await;
+    assert_denied(&r, "contains the location of a table");
+    // The catalog's managed area, where future managed tables go.
+    for url in ["s3://bkt/c/schemas", "s3://bkt/c/schemas/x"] {
+        let r = path_creds(&rbac, MEMBER, url, "READ").await;
+        assert_denied(&r, "catalog");
+    }
+    // A path no securable holds: READ_FILES on the location decides.
+    assert_authorized(&path_creds(&rbac, MEMBER, "s3://bkt/free/x", "READ").await);
+
+    // Granted SELECT on the table, MEMBER may read it by path.
+    let a = schema::get_by_full_name(&rbac.pool, "c", "a")
+        .await
+        .unwrap();
+    let t = uc_db::repos::table::get_by_schema_and_name(&rbac.pool, a.id, "t")
+        .await
+        .unwrap();
+    let member = rbac.user_id(MEMBER).await;
+    rbac.authorizer
+        .grant(member, t.id, Privilege::Select)
+        .await
+        .unwrap();
+    assert_authorized(&path_creds(&rbac, MEMBER, "s3://bkt/data/t/p", "READ").await);
+}
+
+#[tokio::test]
+async fn a_path_outside_any_securable_needs_the_files_privilege() {
+    let rbac = setup().await;
+    let r = path_creds(&rbac, MEMBER, "s3://bkt/free/x", "READ").await;
+    assert_denied(&r, "READ_FILES on external location 'root'");
+    let (s, b) = path_creds(&rbac, MEMBER, "s3://bkt/free/../c", "READ").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+}
+
+// ── The claim is re-checked inside the commit ────────────────────────────────
+
+#[tokio::test]
+async fn a_claim_that_lost_a_race_is_refused_at_commit() {
+    // As if two creates passed the handler's check before either committed:
+    // the second reaches the repo with a location the first now holds.
+    let rbac = setup().await;
+    grant_on_root(&rbac, Privilege::CreateExternalVolume).await;
+    let (s, b) = create_volume(&rbac, MEMBER, "v1", "EXTERNAL", "s3://bkt/v").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let s = schema::get_by_full_name(&rbac.pool, "c", "s")
+        .await
+        .unwrap();
+    let row = uc_db::models::volume::VolumeRow {
+        id: uuid::Uuid::now_v7(),
+        schema_id: s.id,
+        name: "v2".into(),
+        comment: None,
+        storage_location: Some("s3://bkt/v/inner".into()),
+        owner: None,
+        created_at: 0,
+        created_by: None,
+        updated_at: None,
+        updated_by: None,
+        volume_type: "EXTERNAL".into(),
+    };
+    let err = uc_db::repos::volume::create_claiming(&rbac.pool, &row, Some("s3://bkt/v/inner"))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("overlaps the location of an existing volume"),
+        "{err}"
+    );
 }
