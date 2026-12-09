@@ -24,13 +24,24 @@ pub fn split3(s: &str) -> Result<(&str, &str, &str), UcError> {
     Ok((catalog, schema, name))
 }
 
-/// Resolve a caller's `sub` claim to a `uc_users` row. Tries `email` first
-/// (covers UC-issued password/admin tokens), then falls back to `external_id`
-/// (covers OIDC-mapped synthetic principals, which have no email).
+/// The caller's `uc_users` row: the one the auth middleware authenticated
+/// (and checked is enabled), by id.
+///
+/// Only with authorization disabled is there no such row; then `sub` is
+/// resolved by email, then external id, as before.
 pub async fn get_user(
     state: &AppState,
-    sub: &str,
+    claims: &UcClaims,
 ) -> Result<uc_db::models::user::UserRow, UcError> {
+    if let Some(id) = claims.user_id {
+        return user::get_by_id(&state.pool, id)
+            .await
+            .map_err(|_| UcError::unauthenticated("User not found"));
+    }
+    if state.auth_enabled {
+        return Err(UcError::unauthenticated("User not found"));
+    }
+    let sub = claims.sub.as_str();
     if let Some(row) = user::get_by_email(&state.pool, sub).await? {
         return Ok(row);
     }
@@ -72,7 +83,7 @@ pub async fn require_caller(
     if !state.auth_enabled {
         return Ok(());
     }
-    let user = get_user(state, &claims.sub).await?;
+    let user = get_user(state, claims).await?;
     for privilege in privileges {
         if state
             .authorizer
@@ -95,7 +106,7 @@ pub async fn require_metastore_admin(state: &AppState, claims: &UcClaims) -> Res
     if !state.auth_enabled {
         return Ok(());
     }
-    let user = get_user(state, &claims.sub).await?;
+    let user = get_user(state, claims).await?;
     if state
         .authorizer
         .authorize(user.id, state.metastore_id, Privilege::Owner)

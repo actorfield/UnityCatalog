@@ -226,12 +226,11 @@ pub async fn get_me(
     State(state): State<AppState>,
     Extension(claims): Extension<Arc<UcClaims>>,
 ) -> Result<Json<UserResource>, UcError> {
-    // Try DB lookup first (email, then external_id for OIDC-mapped principals);
-    // if no-auth mode and user doesn't exist, return synthetic response
-    let found = match user::get_by_email(&state.pool, &claims.sub).await? {
-        Some(u) => Some(u),
-        None => user::get_by_external_id(&state.pool, &claims.sub).await?,
-    };
+    // The authenticated row; with auth disabled, a synthetic response if
+    // `sub` names no user.
+    let found = crate::catalog_api::helpers::get_user(&state, &claims)
+        .await
+        .ok();
     match found {
         Some(user) => Ok(Json(UserResource {
             id: Some(user.id.to_string()),

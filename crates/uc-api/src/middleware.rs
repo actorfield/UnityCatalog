@@ -38,6 +38,7 @@ pub async fn auth_middleware(
             iat: 0,
             jti: "disabled".to_string(),
             token_type: TokenType::Service,
+            user_id: None,
         });
         req.extensions_mut().insert(dummy);
         return next.run(req).await;
@@ -88,6 +89,7 @@ pub async fn auth_middleware(
                         iat: chrono::Utc::now().timestamp(),
                         jti: uuid::Uuid::now_v7().to_string(),
                         token_type: TokenType::Service,
+                        user_id: Some(row.id),
                     },
                     actor,
                 )

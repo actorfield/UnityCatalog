@@ -29,7 +29,7 @@ pub async fn create(
 ) -> Result<Json<CatalogInfo>, UcError> {
     // Auth: caller needs CREATE_CATALOG on the metastore
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         let allowed = state
             .authorizer
             .authorize(user.id, state.metastore_id, Privilege::CreateCatalog)
@@ -69,7 +69,7 @@ pub async fn create(
 
     // Grant OWNER to the creator
     if state.auth_enabled {
-        if let Ok(user) = get_user(&state, &claims.sub).await {
+        if let Ok(user) = get_user(&state, &claims).await {
             state
                 .authorizer
                 .grant(user.id, id, Privilege::Owner)
@@ -171,7 +171,7 @@ pub async fn update(
 
     // Auth: OWNER on this catalog
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         let allowed = state
             .authorizer
             .authorize(user.id, existing.id, Privilege::Owner)
@@ -240,7 +240,7 @@ pub async fn delete(
     let existing = catalog::get_by_name(&state.pool, &name).await?;
 
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         let allowed = state
             .authorizer
             .authorize(user.id, existing.id, Privilege::Owner)

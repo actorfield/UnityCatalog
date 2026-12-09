@@ -35,7 +35,7 @@ pub async fn create_model(
 ) -> Result<Json<RegisteredModelInfo>, UcError> {
     let schema = schema::get_by_full_name(&state.pool, &req.catalog_name, &req.schema_name).await?;
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(&state, user.id, schema.id, Privilege::CreateModel).await?;
     }
     validate_sql_name(&req.name)?;
@@ -75,7 +75,7 @@ pub async fn create_model(
         property::replace(&state.pool, id, "registered_model", props).await?;
     }
     if state.auth_enabled {
-        if let Ok(user) = get_user(&state, &claims.sub).await {
+        if let Ok(user) = get_user(&state, &claims).await {
             state
                 .authorizer
                 .grant(user.id, id, Privilege::Owner)
@@ -113,7 +113,7 @@ pub async fn list_models(
         model::list_models(&state.pool, schema.id, params.page_token.as_deref(), max).await?;
     // #1105: filter to only models the caller can see when auth is enabled
     let principal = if state.auth_enabled {
-        get_user(&state, &claims.sub).await.ok().map(|u| u.id)
+        get_user(&state, &claims).await.ok().map(|u| u.id)
     } else {
         None
     };
@@ -166,7 +166,7 @@ pub async fn update_model(
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let existing = model::get_model_by_schema_and_name(&state.pool, schema.id, mdl).await?;
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(&state, user.id, existing.id, Privilege::Owner).await?;
     }
     let now = now_ms();
@@ -205,7 +205,7 @@ pub async fn delete_model(
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let existing = model::get_model_by_schema_and_name(&state.pool, schema.id, mdl).await?;
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(&state, user.id, existing.id, Privilege::Owner).await?;
     }
     property::delete_for_entity(&state.pool, existing.id, "registered_model").await?;
@@ -307,7 +307,7 @@ pub async fn update_version(
         .map_err(|_| UcError::invalid_argument("version must be an integer"))?;
     let row = model::get_version(&state.pool, model.id, ver).await?;
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(&state, user.id, model.id, Privilege::Owner).await?;
     }
     let now = now_ms();

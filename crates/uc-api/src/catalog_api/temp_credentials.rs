@@ -22,7 +22,7 @@ pub async fn table_credentials(
     let table = table::get_by_id(&state.pool, req.table_id).await?;
 
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         let priv_needed = match req.operation {
             uc_openapi::catalog::CredentialOperation::Read => Privilege::Select,
             _ => Privilege::Modify,
@@ -57,7 +57,7 @@ pub async fn volume_credentials(
     let volume = volume::get_by_id(&state.pool, req.volume_id).await?;
 
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         let priv_needed = match req.operation {
             uc_openapi::catalog::CredentialOperation::ReadVolume => Privilege::ReadVolume,
             _ => Privilege::Owner,
@@ -136,7 +136,7 @@ pub async fn path_credentials(
     Json(req): Json<GenerateTemporaryPathCredential>,
 ) -> Result<Json<TemporaryCredentials>, UcError> {
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
 
         // Find the external location whose URL is a prefix of the requested path
         let ext_loc = external_location::find_by_path_prefix(&state.pool, &req.url)
