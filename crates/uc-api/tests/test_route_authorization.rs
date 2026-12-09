@@ -226,34 +226,72 @@ const ROUTES: &[Route] = &[
         "/api/1.0/unity-control/scim2/Me",
         Open("the caller's own user"),
     ),
+    r("GET", "/", Open("a fixed greeting, no data")),
 ];
 
-/// The routes the server serves, read from the router source, so a new route
-/// can't be missed by forgetting to list it here.
-fn served_routes() -> BTreeSet<(String, String)> {
+/// The routes the server serves, read from the built router itself, so a new
+/// route can't be missed by forgetting to list it here, however it is added.
+///
+/// axum 0.7 has no API to list routes, but its `Debug` output has them all:
+/// each route id's `MethodRouter` with the methods it serves, and the path of
+/// each route id. The parse fails loudly on anything it doesn't recognise
+/// (a nested service, a custom fallback, a new axum format), rather than
+/// returning fewer routes.
+fn served_routes(app: &axum::Router) -> BTreeSet<(String, String)> {
+    const METHODS: [&str; 9] = [
+        "get", "head", "delete", "options", "patch", "post", "put", "trace", "connect",
+    ];
+    let dump = format!("{app:?}");
+    // Only the main path router: the fallback router reuses route ids.
+    let (main, fallback) = dump
+        .split_once(", fallback_router: ")
+        .expect("axum Router debug format changed");
+    assert!(
+        fallback.contains("default_fallback: true")
+            && fallback.contains("catch_all_fallback: Default(Route)"),
+        "the router has a custom fallback, which serves every unmatched path: {fallback}"
+    );
+    let (routes, paths) = main
+        .split_once("}, node: Node { paths: {")
+        .expect("axum Router debug format changed");
+
+    // RouteId(n): "path"
+    let mut path_of = std::collections::BTreeMap::new();
+    for entry in paths.split("RouteId(").skip(1) {
+        let (id, rest) = entry.split_once("): \"").expect("path entry");
+        let (path, _) = rest.split_once('"').expect("path entry");
+        path_of.insert(id.to_string(), path.to_string());
+    }
+
+    // RouteId(n): MethodRouter(MethodRouter { get: Route, head: None, ... })
     let mut out = BTreeSet::new();
-    for file in ["src/catalog_api/mod.rs", "src/control_api/mod.rs"] {
-        let src =
-            std::fs::read_to_string(format!("{}/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap();
-        let mut chunks = src.split("\"/api/").skip(1);
-        for chunk in chunks.by_ref() {
-            let (path, rest) = chunk.split_once('"').unwrap();
-            // Handlers registered for this path, up to the next path.
-            for method in ["get", "post", "patch", "put", "delete"] {
-                let call = format!("{method}(");
-                let mut from = 0;
-                while let Some(i) = rest[from..].find(&call) {
-                    let at = from + i;
-                    let before = rest[..at].chars().last();
-                    // `get(`, `.get(`, not `get_model(` or `tables::get)`.
-                    if matches!(before, None | Some('.' | ' ' | '\n' | '(')) {
-                        out.insert((method.to_uppercase(), format!("/api/{path}")));
-                    }
-                    from = at + call.len();
-                }
+    let mut seen = 0;
+    for entry in routes.split("RouteId(").skip(1) {
+        let (id, rest) = entry.split_once("): ").expect("route entry");
+        let path = &path_of[id];
+        let body = rest
+            .strip_prefix("MethodRouter(MethodRouter { ")
+            .unwrap_or_else(|| panic!("{path} is not a plain method router: {rest}"));
+        let field = |name: &str| {
+            body.split(", ")
+                .find_map(|f| f.strip_prefix(&format!("{name}: ")))
+                .unwrap_or_else(|| panic!("{path}: no `{name}` in {body}"))
+        };
+        assert!(
+            field("fallback").starts_with("Default("),
+            "{path} has a method fallback, which serves every method"
+        );
+        for m in METHODS {
+            if field(m) != "None" {
+                out.insert((m.to_uppercase(), path.clone()));
             }
         }
+        seen += 1;
     }
+    assert_eq!(seen, path_of.len(), "every route id has a path");
+    // GET also answers HEAD; listing it would only repeat GET.
+    let gets = out.clone();
+    out.retain(|(m, p)| m != "HEAD" || !gets.contains(&("GET".to_string(), p.clone())));
     out
 }
 
@@ -271,13 +309,13 @@ fn every_open_route_says_why() {
     }
 }
 
-#[test]
-fn every_served_route_is_classified() {
+#[tokio::test]
+async fn every_served_route_is_classified() {
     let listed: BTreeSet<(String, String)> = ROUTES
         .iter()
         .map(|r| (r.method.to_string(), r.template.to_string()))
         .collect();
-    let served = served_routes();
+    let served = served_routes(&RbacApp::new().await.app);
     let unlisted: Vec<_> = served.difference(&listed).collect();
     let stale: Vec<_> = listed.difference(&served).collect();
     assert!(
@@ -557,6 +595,56 @@ async fn a_disabled_user_is_refused() {
 }
 
 #[tokio::test]
+async fn a_put_without_active_keeps_a_user_disabled() {
+    let rbac = RbacApp::new().await;
+    let id = rbac.user_id(STRANGER).await;
+    let users = format!("{CTRL}/scim2/Users/{id}");
+    let (s, b) = rbac
+        .call(
+            ADMIN,
+            "PUT",
+            &users,
+            Some(json!({"userName": STRANGER, "active": false})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = rbac
+        .call(ADMIN, "PUT", &users, Some(json!({"userName": "renamed"})))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["active"], json!(false), "{b}");
+}
+
+#[tokio::test]
+async fn a_metastore_admin_cannot_be_disabled() {
+    // Not even by itself: no one would be left to manage the catalog.
+    let rbac = RbacApp::new().await;
+    let id = rbac.user_id(ADMIN).await;
+    let users = format!("{CTRL}/scim2/Users/{id}");
+    let (s, b) = rbac
+        .call(
+            ADMIN,
+            "PUT",
+            &users,
+            Some(json!({"userName": ADMIN, "active": false})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    let (s, b) = rbac
+        .call(
+            ADMIN,
+            "PATCH",
+            &users,
+            Some(
+                json!({"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                        "Operations": [{"op": "replace", "value": {"active": false}}]}),
+            ),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+}
+
+#[tokio::test]
 async fn the_metastore_admin_cannot_be_deleted() {
     let rbac = RbacApp::new().await;
     let id = rbac.user_id(ADMIN).await;
@@ -621,6 +709,17 @@ async fn execute_alone_reads_a_model_but_cannot_write_its_versions() {
         .grant(reader, model.id, uc_types::Privilege::Execute)
         .await
         .unwrap();
+    // EXECUTE, what get asks for, also lists it.
+    let (st, b) = rbac
+        .call(
+            STRANGER,
+            "GET",
+            &format!("{UC}/models?catalog_name={SECRET}&schema_name={SECRET}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    assert_eq!(b["registered_models"][0]["name"], json!(SECRET), "{b}");
     let fq = format!("{SECRET}.{SECRET}.{SECRET}");
 
     for path in [
@@ -653,4 +752,45 @@ async fn execute_alone_reads_a_model_but_cannot_write_its_versions() {
         let (s, b) = rbac.call(STRANGER, method, &path, body).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{method} {path}: {b}");
     }
+}
+
+// ── Handlers act as the row the middleware authenticated ─────────────────────
+
+#[tokio::test]
+async fn a_sub_equal_to_another_users_email_does_not_act_as_them() {
+    // A metastore admin known by email only, as the bootstrap admin is. A
+    // token whose `sub` is that email authenticates as its own new row, and
+    // must be authorized as that row, not as the admin.
+    let rbac = RbacApp::new().await;
+    let boss = uuid::Uuid::now_v7();
+    uc_db::repos::user::create(
+        &rbac.pool,
+        boss,
+        "boss",
+        Some("boss@x.io"),
+        None,
+        "ENABLED",
+        0,
+    )
+    .await
+    .unwrap();
+    uc_auth::Authorizer::grant(
+        &*rbac.authorizer,
+        boss,
+        rbac.metastore_id,
+        uc_types::Privilege::Owner,
+    )
+    .await
+    .unwrap();
+
+    let (s, b) = rbac
+        .call("boss@x.io", "GET", &format!("{CTRL}/scim2/Users"), None)
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    let (s, me) = rbac
+        .call("boss@x.io", "GET", &format!("{CTRL}/scim2/Me"), None)
+        .await;
+    assert_eq!(s, StatusCode::OK, "{me}");
+    assert_ne!(me["id"], json!(boss.to_string()), "{me}");
+    assert_eq!(me["external_id"], json!("boss@x.io"), "{me}");
 }
