@@ -38,6 +38,7 @@ pub async fn create(
         require(&state, user.id, schema.id, Privilege::CreateFunction).await?;
     }
     validate_sql_name(&fi.name)?;
+    state.limits.function(&fi)?;
     let id = Uuid::now_v7();
     let now = now_ms();
     let row = FunctionRow {
@@ -210,6 +211,8 @@ pub async fn update(
         TransferTo::SelfUnlessAdmin,
     )
     .await?;
+    state.limits.comment("function", req.comment.as_deref())?;
+    state.limits.properties(req.properties.as_ref())?;
     let row = function::update(
         &state.pool,
         existing.id,
