@@ -686,3 +686,50 @@ async fn a_claim_that_lost_a_race_is_refused_at_commit() {
         "{err}"
     );
 }
+
+// ── Policy wildcards and variables ───────────────────────────────────────────
+
+#[tokio::test]
+async fn a_wildcard_or_variable_is_refused_wherever_a_location_is_named() {
+    // `s3://bkt/data/*` passes every overlap check as a string, but a policy
+    // for it would cover everything under `s3://bkt/data`.
+    let rbac = setup().await;
+    grant_on_root(&rbac, Privilege::CreateExternalTable).await;
+    grant_on_root(&rbac, Privilege::ReadFiles).await;
+    for bad in [
+        "s3://bkt/data/*",
+        "s3://bkt/data/t*",
+        "s3://bkt/${aws:username}",
+        "s3://bkt/$x",
+    ] {
+        let (s, b) = create_table(&rbac, MEMBER, "t", bad).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "table {bad}: {b}");
+        let (s, b) = create_volume(&rbac, MEMBER, "v", "EXTERNAL", bad).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "volume {bad}: {b}");
+        let (s, b) = path_creds(&rbac, MEMBER, bad, "READ").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "path {bad}: {b}");
+        let (s, b) = rbac
+            .call(
+                ADMIN,
+                "POST",
+                &format!("{UC}/external-locations"),
+                Some(
+                    json!({"name": "w", "url": bad.replace("s3://bkt", "s3://other"),
+                            "credential_name": "cred"}),
+                ),
+            )
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "external location {bad}: {b}");
+        let (s, b) = patch_location(&rbac, ADMIN, "root", json!({"url": bad})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "patch {bad}: {b}");
+    }
+    let (s, b) = rbac
+        .call(
+            ADMIN,
+            "POST",
+            &format!("{UC}/catalogs"),
+            Some(json!({"name": "w", "storage_root": "s3://bkt/w/*"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "catalog root: {b}");
+}
