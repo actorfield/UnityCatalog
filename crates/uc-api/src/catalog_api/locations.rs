@@ -10,8 +10,9 @@ use std::sync::Arc;
 
 use uc_auth::UcClaims;
 use uc_db::repos::{external_location, location};
-use uc_errors::UcError;
+use uc_errors::{ErrorCode, UcError};
 use uc_types::Privilege;
+use uuid::Uuid;
 
 use super::helpers::get_user;
 use crate::state::AppState;
@@ -126,6 +127,102 @@ pub async fn authorize_location(
         // As upstream: a table or volume outside every external location is
         // allowed. No credential can be vended for it (there is no role).
         None => Ok(()),
+    }
+}
+
+/// Authorize path credentials for `url`, as upstream does: if a securable
+/// holds the path, its own privilege decides (the privilege its own credential
+/// endpoint asks for); only a path no securable holds falls back to
+/// READ_FILES / WRITE_FILES on the external location covering it. A path that
+/// contains a securable, or lies in a storage root's managed area outside any
+/// securable, is refused: it would reach data the securables' privileges guard.
+pub async fn authorize_path(
+    state: &AppState,
+    user_id: Uuid,
+    url: &str,
+    write: bool,
+) -> Result<(), UcError> {
+    let owners = location::find_overlapping(&state.pool, url).await;
+    let is_area = |o: &location::Owner| matches!(o.kind, "catalog" | "schema");
+    // `url` is at or below the securable's path.
+    let holds = |o: &location::Owner| location::is_within(url, &o.url);
+    // `url` is the managed area itself, which holds every managed securable.
+    let is_whole_area = |o: &location::Owner| is_area(o) && location::is_within(&o.url, url);
+
+    if let Some(o) = owners.iter().find(|o| !holds(o) || is_whole_area(o)) {
+        return Err(UcError::permission_denied(format!(
+            "path '{url}' contains the location of a {} ('{}'); request that securable's credentials instead",
+            o.kind, o.url
+        )));
+    }
+    // The most specific securable holding the path.
+    let holder = owners
+        .iter()
+        .filter(|o| !is_area(o))
+        .max_by_key(|o| o.url.trim_end_matches('/').len());
+    if let Some(o) = holder {
+        let (privilege, what) = match (o.kind, write) {
+            ("table", false) => (Privilege::Select, "table"),
+            ("table", true) => (Privilege::Modify, "table"),
+            ("volume", false) => (Privilege::ReadVolume, "volume"),
+            ("volume", true) => (Privilege::Owner, "volume"),
+            ("registered model", false) => (Privilege::Execute, "registered model"),
+            ("registered model", true) => (Privilege::Owner, "registered model"),
+            // A staging table's credentials come from its own endpoint, for
+            // its creator only.
+            _ => {
+                return Err(UcError::permission_denied(format!(
+                    "path '{url}' is in the location of a {}; request its credentials instead",
+                    o.kind
+                )))
+            }
+        };
+        return if state
+            .authorizer
+            .authorize(user_id, o.id, privilege.clone())
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(UcError::permission_denied(format!(
+                "{} on the {what} at '{}' is required for path '{url}'",
+                privilege.as_casbin_str(),
+                o.url
+            )))
+        };
+    }
+    if let Some(o) = owners.iter().find(|o| is_area(o)) {
+        return Err(UcError::permission_denied(format!(
+            "path '{url}' is in the managed storage of a {} ('{}')",
+            o.kind, o.url
+        )));
+    }
+
+    let loc = external_location::find_by_path_prefix(&state.pool, url)
+        .await?
+        .ok_or_else(|| {
+            UcError::new(
+                ErrorCode::NotFound,
+                format!("No external location found covering path '{url}'"),
+            )
+        })?;
+    let privilege = if write {
+        Privilege::WriteFiles
+    } else {
+        Privilege::ReadFiles
+    };
+    if state
+        .authorizer
+        .authorize(user_id, loc.id, privilege.clone())
+        .await?
+    {
+        Ok(())
+    } else {
+        Err(UcError::permission_denied(format!(
+            "{} on external location '{}' is required for path '{url}'",
+            privilege.as_casbin_str(),
+            loc.name
+        )))
     }
 }
 

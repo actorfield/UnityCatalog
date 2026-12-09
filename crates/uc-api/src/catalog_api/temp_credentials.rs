@@ -1,4 +1,8 @@
-use crate::{catalog_api::helpers::get_user, state::AppState};
+use crate::{
+    catalog_api::helpers::get_user,
+    catalog_api::locations::{authorize_path, validate_location},
+    state::AppState,
+};
 use axum::{extract::State, Extension, Json};
 use std::sync::Arc;
 use uc_auth::UcClaims;
@@ -98,41 +102,20 @@ pub async fn model_version_credentials(
     Ok(Json(state.credential_vendor.vend(&ctx).await?))
 }
 
-/// Fix for issue #1160: authorize against the matched external location's privilege
-/// (READ_FILES / WRITE_FILES), NOT OWNER on metastore (which was too restrictive in Java).
+/// Credentials for a path: see `locations::authorize_path`.
 pub async fn path_credentials(
     State(state): State<AppState>,
     Extension(claims): Extension<Arc<UcClaims>>,
     Json(req): Json<GenerateTemporaryPathCredential>,
 ) -> Result<Json<TemporaryCredentials>, UcError> {
+    validate_location(&req.url)?;
     if state.auth_enabled {
         let user = get_user(&state, &claims.sub).await?;
-
-        // Find the external location whose URL is a prefix of the requested path
-        let ext_loc = external_location::find_by_path_prefix(&state.pool, &req.url)
-            .await?
-            .ok_or_else(|| {
-                UcError::new(
-                    ErrorCode::NotFound,
-                    format!("No external location found covering path '{}'", req.url),
-                )
-            })?;
-
-        // Require READ_FILES or WRITE_FILES on the external location (not OWNER on metastore)
-        let required = match req.operation {
-            uc_openapi::catalog::CredentialOperation::Read => Privilege::ReadFiles,
-            _ => Privilege::WriteFiles,
-        };
-        if !state
-            .authorizer
-            .authorize(user.id, ext_loc.id, required)
-            .await?
-        {
-            return Err(UcError::permission_denied(format!(
-                "Insufficient privileges on external location '{}'",
-                ext_loc.name
-            )));
-        }
+        let write = !matches!(
+            req.operation,
+            uc_openapi::catalog::CredentialOperation::Read
+        );
+        authorize_path(&state, user.id, &req.url, write).await?;
     }
 
     let ctx = build_ctx(&req.url, to_internal_op(&req.operation), None, &state).await?;
