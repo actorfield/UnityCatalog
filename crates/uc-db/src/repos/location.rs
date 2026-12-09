@@ -13,9 +13,21 @@ fn trim(url: &str) -> &str {
     url.trim_end_matches('/')
 }
 
+/// Hadoop's `s3a://` and `s3n://` name the same objects as `s3://`.
+fn same_scheme(url: &str) -> std::borrow::Cow<'_, str> {
+    match url
+        .strip_prefix("s3a://")
+        .or_else(|| url.strip_prefix("s3n://"))
+    {
+        Some(rest) => format!("s3://{rest}").into(),
+        None => url.into(),
+    }
+}
+
 /// `path` is `base` or below it.
 pub fn is_within(path: &str, base: &str) -> bool {
-    let (path, base) = (trim(path), trim(base));
+    let (path, base) = (same_scheme(path), same_scheme(base));
+    let (path, base) = (trim(&path), trim(&base));
     if base.is_empty() {
         return false;
     }
@@ -98,7 +110,7 @@ pub async fn find_overlapping(store: &Store, url: &str) -> Vec<Owner> {
 pub fn external_location_below_in(snap: &Snapshot, url: &str) -> Option<String> {
     snap.iter(EntityKind::ExternalLocation)
         .find_map(|row| match row {
-            Row::ExternalLocation(l) if is_within(&l.url, url) && trim(&l.url) != trim(url) => {
+            Row::ExternalLocation(l) if is_within(&l.url, url) && !is_within(url, &l.url) => {
                 Some(l.name.clone())
             }
             _ => None,
@@ -159,6 +171,14 @@ mod tests {
             "s3://b/org/u_x/drive",
             &managed_area("s3://b/org")
         ));
+    }
+
+    #[test]
+    fn s3a_and_s3n_name_the_same_objects_as_s3() {
+        assert!(is_within("s3a://b/org/x", "s3://b/org"));
+        assert!(is_within("s3://b/org/x", "s3n://b/org/"));
+        assert!(overlaps("s3a://b/org", "s3://b/org/x"));
+        assert!(!is_within("s3a://b/org2", "s3://b/org"));
     }
 
     #[test]

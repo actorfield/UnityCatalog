@@ -94,10 +94,6 @@ pub async fn delete(store: &Store, name: &str) -> Result<(), UcError> {
         .await
 }
 
-fn trim(url: &str) -> &str {
-    url.trim_end_matches('/')
-}
-
 /// External locations may not overlap, or the location covering a path, and so
 /// the credential and grants that apply to it, would be a matter of length.
 fn check_url_free(snap: &Snapshot, url: &str, except: Option<Uuid>) -> Result<(), UcError> {
@@ -167,7 +163,9 @@ pub async fn update(
                 row.name = target.to_string();
             }
             if let Some(u) = url {
-                if trim(u) != trim(&row.url) {
+                let same = super::location::is_within(u, &row.url)
+                    && super::location::is_within(&row.url, u);
+                if !same {
                     check_url_free(snap, u, Some(row.id))?;
                     // Moving a location in use would leave its securables
                     // uncovered, and moving one over securables would hand
