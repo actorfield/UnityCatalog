@@ -733,3 +733,107 @@ async fn a_wildcard_or_variable_is_refused_wherever_a_location_is_named() {
         .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "catalog root: {b}");
 }
+
+// ── Volume writes: READ_VOLUME + WRITE_VOLUME, or OWNER ─────────────────────
+
+/// ADMIN's volume `c.a.v` at `s3://bkt/vol` in ADMIN's schema `c.a`, and
+/// its id.
+async fn admins_volume(rbac: &RbacApp) -> String {
+    let ok = |(s, b): (StatusCode, Value)| {
+        assert_eq!(s, StatusCode::OK, "{b}");
+        b
+    };
+    ok(rbac
+        .call(
+            ADMIN,
+            "POST",
+            &format!("{UC}/schemas"),
+            Some(json!({"name": "a", "catalog_name": "c"})),
+        )
+        .await);
+    let v = ok(rbac
+        .call(
+            ADMIN,
+            "POST",
+            &format!("{UC}/volumes"),
+            Some(json!({"name": "v", "catalog_name": "c", "schema_name": "a",
+                        "volume_type": "EXTERNAL", "storage_location": "s3://bkt/vol"})),
+        )
+        .await);
+    v["volume_id"].as_str().unwrap().to_string()
+}
+
+async fn grant_on_volume(rbac: &RbacApp, sub: &str, privileges: &[&str]) {
+    let (s, b) = rbac
+        .call(
+            ADMIN,
+            "PATCH",
+            &format!("{UC}/permissions/volume/c.a.v"),
+            Some(json!({"changes": [{"principal": sub, "add": privileges, "remove": []}]})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+/// Whether `sub` may read and may write `c.a.v`, through volume credentials
+/// and through path credentials. The two must agree.
+async fn volume_access(rbac: &RbacApp, sub: &str, id: &str) -> (bool, bool) {
+    let allowed = |r: (StatusCode, Value)| match r.0 {
+        StatusCode::FORBIDDEN => false,
+        StatusCode::BAD_REQUEST => panic!("{}", r.1),
+        _ => true, // authorized; vending itself fails in tests (no STS)
+    };
+    let uri = format!("{UC}/temporary-volume-credentials");
+    let creds = |op: &'static str| {
+        rbac.call(
+            sub,
+            "POST",
+            &uri,
+            Some(json!({"volume_id": id, "operation": op})),
+        )
+    };
+    let read = allowed(creds("READ_VOLUME").await);
+    let write = allowed(creds("WRITE_VOLUME").await);
+    let path_read = allowed(path_creds(rbac, sub, "s3://bkt/vol/f", "READ").await);
+    let path_write = allowed(path_creds(rbac, sub, "s3://bkt/vol/f", "READ_WRITE").await);
+    assert_eq!(
+        (read, write),
+        (path_read, path_write),
+        "{sub}: volume vs path credentials"
+    );
+    (read, write)
+}
+
+#[tokio::test]
+async fn a_reader_reads_a_volume_and_cannot_write_it() {
+    let rbac = setup().await;
+    let id = admins_volume(&rbac).await;
+    grant_on_volume(&rbac, "viewer", &["READ_VOLUME"]).await;
+    assert_eq!(volume_access(&rbac, "viewer", &id).await, (true, false));
+}
+
+#[tokio::test]
+async fn a_writer_with_read_volume_and_write_volume_reads_and_writes() {
+    let rbac = setup().await;
+    let id = admins_volume(&rbac).await;
+    grant_on_volume(&rbac, "editor", &["READ_VOLUME", "WRITE_VOLUME"]).await;
+    assert_eq!(volume_access(&rbac, "editor", &id).await, (true, true));
+}
+
+#[tokio::test]
+async fn write_volume_alone_does_not_write() {
+    // As upstream, writing needs READ_VOLUME too.
+    let rbac = setup().await;
+    let id = admins_volume(&rbac).await;
+    grant_on_volume(&rbac, "half", &["WRITE_VOLUME"]).await;
+    assert_eq!(volume_access(&rbac, "half", &id).await, (false, false));
+}
+
+#[tokio::test]
+async fn a_caller_with_neither_privilege_is_refused() {
+    let rbac = setup().await;
+    let id = admins_volume(&rbac).await;
+    assert_eq!(volume_access(&rbac, "outsider", &id).await, (false, false));
+    // The owner can do both.
+    assert_eq!(volume_access(&rbac, ADMIN, &id).await, (true, true));
+}
