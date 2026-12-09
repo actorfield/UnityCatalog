@@ -61,6 +61,51 @@ pub async fn require(
     Ok(())
 }
 
+/// With authorization on, require the caller to hold one of `privileges` on
+/// `resource`, directly or through the hierarchy. A denial is 403.
+pub async fn require_caller(
+    state: &AppState,
+    claims: &UcClaims,
+    resource: Uuid,
+    privileges: &[Privilege],
+) -> Result<(), UcError> {
+    if !state.auth_enabled {
+        return Ok(());
+    }
+    let user = get_user(state, &claims.sub).await?;
+    for privilege in privileges {
+        if state
+            .authorizer
+            .authorize(user.id, resource, privilege.clone())
+            .await?
+        {
+            return Ok(());
+        }
+    }
+    let names: Vec<&str> = privileges.iter().map(Privilege::as_casbin_str).collect();
+    Err(UcError::permission_denied(format!(
+        "{} required on {resource}",
+        names.join(" or ")
+    )))
+}
+
+/// With authorization on, require the caller to be a metastore admin (OWNER
+/// on the metastore).
+pub async fn require_metastore_admin(state: &AppState, claims: &UcClaims) -> Result<(), UcError> {
+    if !state.auth_enabled {
+        return Ok(());
+    }
+    let user = get_user(state, &claims.sub).await?;
+    if state
+        .authorizer
+        .authorize(user.id, state.metastore_id, Privilege::Owner)
+        .await?
+    {
+        return Ok(());
+    }
+    Err(UcError::permission_denied("metastore admin required"))
+}
+
 pub fn auth_sub<'a>(state: &AppState, claims: &'a UcClaims) -> Option<&'a str> {
     if state.auth_enabled {
         Some(claims.sub.as_str())

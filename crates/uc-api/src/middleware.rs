@@ -69,6 +69,12 @@ pub async fn auth_middleware(
     // are not collapsed into a single shared principal.
     let (claims, actor) = match decode_oidc_sub(oidc, &token) {
         Ok(sub) => match user::find_or_create_by_external_id(&state.pool, &sub).await {
+            // A disabled user is refused here: the claims below are marked
+            // Service, which skips the state check further down.
+            Ok(row) if !row.is_enabled() => {
+                let err = UcError::unauthenticated("User account is disabled");
+                return error_into_response(err, ErrorFormat::Catalog);
+            }
             Ok(row) => {
                 let name = row
                     .email
