@@ -29,6 +29,12 @@ pub enum Privilege {
     CreateExternalVolume,
     CreateManagedStorage,
     CreateStorageCredential,
+    /// Manage a securable without owning it: update and delete it, and change
+    /// its grants (not ownership). Implied by OWNER; NOT implied by
+    /// ALL_PRIVILEGES, which confers no management authority. Confers no data
+    /// access on its own: a MANAGE holder sees the object's metadata but needs
+    /// SELECT / READ_VOLUME / EXECUTE for its content, as upstream.
+    Manage,
 }
 
 impl Privilege {
@@ -56,6 +62,7 @@ impl Privilege {
             Self::CreateExternalVolume => "CREATE_EXTERNAL_VOLUME",
             Self::CreateManagedStorage => "CREATE_MANAGED_STORAGE",
             Self::CreateStorageCredential => "CREATE_STORAGE_CREDENTIAL",
+            Self::Manage => "MANAGE",
         }
     }
 
@@ -82,12 +89,15 @@ impl Privilege {
             "CREATE_EXTERNAL_VOLUME" => Some(Self::CreateExternalVolume),
             "CREATE_MANAGED_STORAGE" => Some(Self::CreateManagedStorage),
             "CREATE_STORAGE_CREDENTIAL" => Some(Self::CreateStorageCredential),
+            "MANAGE" => Some(Self::Manage),
             _ => None,
         }
     }
 
-    /// Every concrete privilege — excludes the umbrella `Owner`/`AllPrivileges`,
-    /// which imply these via the hierarchy rather than being requested directly.
+    /// Every concrete privilege that `AllPrivileges` implies — excludes the
+    /// umbrella `Owner`/`AllPrivileges`, which imply these via the hierarchy
+    /// rather than being requested directly, and `Manage`, which only `Owner`
+    /// implies.
     pub fn specific() -> &'static [Privilege] {
         use Privilege::*;
         &[
@@ -115,14 +125,21 @@ impl Privilege {
 
     /// Privilege-implication edges for the casbin `g3` grouping, expressed as
     /// data (seeded into `casbin_rule`, not hardcoded in the matcher):
-    ///   `OWNER -> ALL_PRIVILEGES -> {every specific privilege}`.
+    ///   `OWNER -> ALL_PRIVILEGES -> {every specific privilege}`, and
+    ///   `OWNER -> MANAGE`.
     /// A grant of a parent action satisfies a request for any descendant, so
     /// e.g. an OWNER grant authorizes SELECT/MODIFY/READ_VOLUME/… centrally.
     pub fn hierarchy_edges() -> Vec<(&'static str, &'static str)> {
-        let mut edges = vec![(
-            Privilege::Owner.as_casbin_str(),
-            Privilege::AllPrivileges.as_casbin_str(),
-        )];
+        let mut edges = vec![
+            (
+                Privilege::Owner.as_casbin_str(),
+                Privilege::AllPrivileges.as_casbin_str(),
+            ),
+            (
+                Privilege::Owner.as_casbin_str(),
+                Privilege::Manage.as_casbin_str(),
+            ),
+        ];
         for p in Privilege::specific() {
             edges.push((Privilege::AllPrivileges.as_casbin_str(), p.as_casbin_str()));
         }
@@ -279,6 +296,7 @@ mod tests {
             Privilege::CreateExternalVolume,
             Privilege::CreateManagedStorage,
             Privilege::CreateStorageCredential,
+            Privilege::Manage,
         ];
         for p in &all {
             let s = p.as_casbin_str();
@@ -297,11 +315,15 @@ mod tests {
         assert!(edges.contains(&("ALL_PRIVILEGES", "SELECT")));
         assert!(edges.contains(&("ALL_PRIVILEGES", "MODIFY")));
         assert!(edges.contains(&("ALL_PRIVILEGES", "READ_VOLUME")));
-        // one edge for OWNER->ALL plus one per specific privilege
-        assert_eq!(edges.len(), 1 + Privilege::specific().len());
-        // umbrella privileges are not themselves "specific"
+        // OWNER -> MANAGE, but ALL_PRIVILEGES does not imply MANAGE
+        assert!(edges.contains(&("OWNER", "MANAGE")));
+        assert!(!edges.contains(&("ALL_PRIVILEGES", "MANAGE")));
+        // OWNER->ALL, OWNER->MANAGE, plus one per specific privilege
+        assert_eq!(edges.len(), 2 + Privilege::specific().len());
+        // umbrella privileges and MANAGE are not "specific"
         assert!(!Privilege::specific().contains(&Privilege::Owner));
         assert!(!Privilege::specific().contains(&Privilege::AllPrivileges));
+        assert!(!Privilege::specific().contains(&Privilege::Manage));
     }
 
     #[test]

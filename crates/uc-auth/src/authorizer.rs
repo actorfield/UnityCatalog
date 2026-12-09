@@ -707,6 +707,21 @@ mod tests {
         assert!(auth.authorize(p2, kept, Privilege::Modify).await.unwrap());
     }
 
+    #[tokio::test]
+    async fn owner_implies_manage_but_all_privileges_does_not() {
+        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let (owner, all, mgr) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let r = Uuid::now_v7();
+        auth.grant(owner, r, Privilege::Owner).await.unwrap();
+        auth.grant(all, r, Privilege::AllPrivileges).await.unwrap();
+        auth.grant(mgr, r, Privilege::Manage).await.unwrap();
+        assert!(auth.authorize(owner, r, Privilege::Manage).await.unwrap());
+        assert!(!auth.authorize(all, r, Privilege::Manage).await.unwrap());
+        // MANAGE confers no data access and is not OWNER.
+        assert!(!auth.authorize(mgr, r, Privilege::Select).await.unwrap());
+        assert!(!auth.authorize(mgr, r, Privilege::Owner).await.unwrap());
+    }
+
     // ── ABAC capability ───────────────────────────────────────────────────────
 
     #[tokio::test]
