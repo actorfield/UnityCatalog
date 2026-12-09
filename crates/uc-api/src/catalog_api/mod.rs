@@ -71,7 +71,9 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/2.1/unity-catalog/functions/:name",
-            get(functions::get).delete(functions::delete),
+            get(functions::get)
+                .patch(functions::update)
+                .delete(functions::delete),
         )
         // Registered Models
         .route(

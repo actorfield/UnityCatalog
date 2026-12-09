@@ -9,7 +9,7 @@
 
 //! Authorization of tables, volumes and functions with the real casbin
 //! authorizer (actorfield/UnityCatalog#20, PR A): authorized `get` (403 when
-//! denied), MANAGE, grant cleanup on delete.
+//! denied), MANAGE, grant cleanup on delete, function owner and PATCH.
 
 mod common;
 use axum::http::StatusCode;
@@ -328,4 +328,155 @@ async fn recreated_table_does_not_inherit_old_grants() {
         .call("bob", "GET", &format!("{UC}/tables/{T}"), None)
         .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+// ── Owner on create ───────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn create_records_the_creator_as_owner() {
+    let app = setup().await;
+    for (path, name, _, _) in SECURABLES {
+        let b = ok(&app, ADMIN, "GET", &format!("{UC}/{path}/{name}"), None).await;
+        assert_eq!(b["owner"], ADMIN, "{path}: {b}");
+    }
+}
+
+// ── Function PATCH and ownership transfer ─────────────────────────────────────
+
+async fn direct_owners(app: &RbacApp, id: Uuid) -> Vec<Uuid> {
+    app.authorizer
+        .list_grants_on_resource(id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(_, p)| p.contains(&Privilege::Owner))
+        .map(|(u, _)| u)
+        .collect()
+}
+
+#[tokio::test]
+async fn function_patch_updates_comment_and_properties() {
+    let app = setup().await;
+    let b = ok(
+        &app,
+        ADMIN,
+        "PATCH",
+        &format!("{UC}/functions/{F}"),
+        Some(json!({"comment": "doubled", "properties": {"k": "v"}})),
+    )
+    .await;
+    assert_eq!(b["comment"], "doubled");
+    assert_eq!(b["properties"]["k"], "v");
+    assert_eq!(b["updated_by"], ADMIN);
+    let b = ok(&app, ADMIN, "GET", &format!("{UC}/functions/{F}"), None).await;
+    assert_eq!(b["comment"], "doubled");
+    assert_eq!(b["routine_definition"], "1", "definition is untouched");
+}
+
+#[tokio::test]
+async fn function_patch_needs_owner_or_manage() {
+    let app = setup().await;
+    admin_grant(&app, "function", F, "bob", "EXECUTE").await;
+    let (s, _) = app
+        .call(
+            "bob",
+            "PATCH",
+            &format!("{UC}/functions/{F}"),
+            Some(json!({"comment": "x"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    admin_grant(&app, "function", F, "mgr", "MANAGE").await;
+    ok(
+        &app,
+        "mgr",
+        "PATCH",
+        &format!("{UC}/functions/{F}"),
+        Some(json!({"comment": "x"})),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn function_owner_transfer_moves_the_owner_grant() {
+    let app = setup().await;
+    let f = ok(&app, ADMIN, "GET", &format!("{UC}/functions/{F}"), None).await;
+    let id = id_of(&f, "functions");
+    let admin = app.user_id(ADMIN).await;
+    let mgr = app.user_id("mgr").await;
+    let bob = app.user_id("bob").await;
+    admin_grant(&app, "function", F, "mgr", "MANAGE").await;
+
+    // A manager may not give the function to someone else ...
+    let (s, _) = app
+        .call(
+            "mgr",
+            "PATCH",
+            &format!("{UC}/functions/{F}"),
+            Some(json!({"owner": "bob"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(direct_owners(&app, id).await, vec![admin]);
+
+    // ... but may take it, which replaces the previous direct OWNER grant.
+    let b = ok(
+        &app,
+        "mgr",
+        "PATCH",
+        &format!("{UC}/functions/{F}"),
+        Some(json!({"owner": "mgr"})),
+    )
+    .await;
+    assert_eq!(b["owner"], "mgr");
+    assert_eq!(direct_owners(&app, id).await, vec![mgr]);
+
+    // A metastore admin may give it to anyone.
+    let b = ok(
+        &app,
+        ADMIN,
+        "PATCH",
+        &format!("{UC}/functions/{F}"),
+        Some(json!({"owner": "bob"})),
+    )
+    .await;
+    assert_eq!(b["owner"], "bob");
+    assert_eq!(direct_owners(&app, id).await, vec![bob]);
+    ok(&app, "bob", "DELETE", &format!("{UC}/functions/{F}"), None).await;
+}
+
+#[tokio::test]
+async fn owner_transfer_to_unknown_user_is_404_and_changes_nothing() {
+    let app = setup().await;
+    let (s, b) = app
+        .call(
+            ADMIN,
+            "PATCH",
+            &format!("{UC}/functions/{F}"),
+            Some(json!({"owner": "nobody@example.com", "comment": "x"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    let b = ok(&app, ADMIN, "GET", &format!("{UC}/functions/{F}"), None).await;
+    assert_eq!(b["owner"], ADMIN);
+    assert!(b["comment"].is_null());
+}
+
+#[tokio::test]
+async fn volume_owner_transfer_moves_the_owner_grant() {
+    let app = setup().await;
+    let v = ok(&app, ADMIN, "GET", &format!("{UC}/volumes/{V}"), None).await;
+    let id = id_of(&v, "volumes");
+    let bob = app.user_id("bob").await;
+    let b = ok(
+        &app,
+        ADMIN,
+        "PATCH",
+        &format!("{UC}/volumes/{V}"),
+        Some(json!({"owner": "bob"})),
+    )
+    .await;
+    assert_eq!(b["owner"], "bob");
+    assert_eq!(direct_owners(&app, id).await, vec![bob]);
 }

@@ -130,6 +130,43 @@ pub async fn list(
     Ok((rows, next))
 }
 
+/// Set a function's comment and/or owner. Fields left `None` are unchanged.
+pub async fn update(
+    store: &Store,
+    id: Uuid,
+    comment: Option<&str>,
+    owner: Option<&str>,
+    updated_at: i64,
+    updated_by: Option<&str>,
+) -> Result<FunctionRow, UcError> {
+    store
+        .commit("UPDATE FUNCTION", |snap| {
+            let current = snap.get(EntityKind::Function, id).ok_or_else(|| {
+                UcError::new(ErrorCode::NotFound, format!("Function '{}' not found", id))
+            })?;
+            let mut row = fn_of(current)?;
+            if let Some(c) = comment {
+                row.comment = Some(c.to_string());
+            }
+            if let Some(o) = owner {
+                row.owner = Some(o.to_string());
+            }
+            row.updated_at = Some(updated_at);
+            row.updated_by = updated_by.map(str::to_owned);
+            let body = serde_json::to_value(&row)
+                .map_err(|e| UcError::new(ErrorCode::Internal, e.to_string()))?;
+            Ok((
+                vec![Action::Upsert {
+                    kind: EntityKind::Function,
+                    id,
+                    body,
+                }],
+                row,
+            ))
+        })
+        .await
+}
+
 /// Drops the function and its parameters in one commit.
 ///
 /// The SQL deletes parameters first, then the function, then reports NotFound

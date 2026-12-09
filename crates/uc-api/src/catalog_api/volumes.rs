@@ -64,7 +64,8 @@ pub async fn create(
         name: req.name.clone(),
         comment: req.comment.clone(),
         storage_location,
-        owner: None,
+        // The creator is granted OWNER below; record it so get/list show it.
+        owner: auth_sub(&state, &claims).map(String::from),
         created_at: now,
         created_by: auth_sub(&state, &claims).map(String::from),
         updated_at: None,
@@ -175,16 +176,21 @@ pub async fn update(
         )
         .await?;
     }
+    let transfer =
+        check_owner_transfer(&state, &claims, req.owner.as_deref(), TransferTo::Anyone).await?;
     let row = volume::update(
         &state.pool,
         existing.id,
         req.new_name.as_deref(),
         req.comment.as_deref(),
-        req.owner.as_deref(),
+        transfer.as_ref().map(|t| t.name.as_str()),
         now_ms(),
         auth_sub(&state, &claims),
     )
     .await?;
+    if let Some(t) = &transfer {
+        t.apply(&state, existing.id).await?;
+    }
     if let Some(ref props) = req.properties {
         property::replace(&state.pool, existing.id, "volume", props).await?;
     }

@@ -117,6 +117,104 @@ pub async fn remove_authorizations(state: &AppState, resource: Uuid) -> Result<(
     state.authorizer.remove_hierarchy_children(resource).await
 }
 
+/// Resolve a principal named in a request (an email, or an OIDC subject for
+/// principals that have none) to an existing user.
+pub async fn resolve_principal(
+    state: &AppState,
+    name: &str,
+) -> Result<uc_db::models::user::UserRow, UcError> {
+    if let Some(row) = user::get_by_email(&state.pool, name).await? {
+        return Ok(row);
+    }
+    user::get_by_external_id(&state.pool, name)
+        .await?
+        .ok_or_else(|| UcError::not_found("User", name))
+}
+
+/// A checked ownership transfer, applied with [`OwnerTransfer::apply`] once
+/// the object's row is updated, so a failed update leaves the grants alone.
+pub struct OwnerTransfer {
+    /// The name to store in the object's `owner` field.
+    pub name: String,
+    /// The new owner's user id; `None` when auth is disabled.
+    target: Option<Uuid>,
+}
+
+/// Who may give an object to someone other than themselves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TransferTo {
+    /// Anyone who passed the object's update check (OWNER or MANAGE), as
+    /// upstream for volumes.
+    Anyone,
+    /// Only a metastore admin, as upstream for functions; others may only
+    /// take ownership themselves.
+    SelfUnlessAdmin,
+}
+
+/// Check an ownership transfer named in an update request. Returns `None` when
+/// the request names no new owner. The caller has already passed the object's
+/// update check (OWNER or MANAGE).
+pub async fn check_owner_transfer(
+    state: &AppState,
+    claims: &UcClaims,
+    new_owner: Option<&str>,
+    rule: TransferTo,
+) -> Result<Option<OwnerTransfer>, UcError> {
+    let Some(new_owner) = new_owner else {
+        return Ok(None);
+    };
+    if new_owner.trim().is_empty() {
+        return Err(UcError::invalid_argument("New owner must be specified."));
+    }
+    if !state.auth_enabled {
+        return Ok(Some(OwnerTransfer {
+            name: new_owner.to_string(),
+            target: None,
+        }));
+    }
+    let target = resolve_principal(state, new_owner).await?;
+    if rule == TransferTo::SelfUnlessAdmin {
+        let caller = get_user(state, &claims.sub).await?;
+        if target.id != caller.id
+            && !state
+                .authorizer
+                .authorize(caller.id, state.metastore_id, Privilege::Owner)
+                .await?
+        {
+            return Err(UcError::permission_denied(
+                "Only a metastore admin can transfer ownership to another user.",
+            ));
+        }
+    }
+    Ok(Some(OwnerTransfer {
+        name: new_owner.to_string(),
+        target: Some(target.id),
+    }))
+}
+
+impl OwnerTransfer {
+    /// Move the OWNER grant to the new owner, so the `owner` field and the
+    /// grant never disagree. Previous direct OWNER grants on the object are
+    /// revoked; ownership inherited from the schema or catalog is untouched.
+    pub async fn apply(&self, state: &AppState, resource: Uuid) -> Result<(), UcError> {
+        let Some(target) = self.target else {
+            return Ok(());
+        };
+        for (principal, privs) in state.authorizer.list_grants_on_resource(resource).await? {
+            if principal != target && privs.contains(&Privilege::Owner) {
+                state
+                    .authorizer
+                    .revoke(principal, resource, Privilege::Owner)
+                    .await?;
+            }
+        }
+        state
+            .authorizer
+            .grant(target, resource, Privilege::Owner)
+            .await
+    }
+}
+
 pub fn auth_sub<'a>(state: &AppState, claims: &'a UcClaims) -> Option<&'a str> {
     if state.auth_enabled {
         Some(claims.sub.as_str())

@@ -120,7 +120,8 @@ pub async fn create(
         schema_id: schema.id,
         name: req.name.clone(),
         r#type: format!("{:?}", req.table_type).to_uppercase(),
-        owner: None,
+        // The creator is granted OWNER below; record it so get/list show it.
+        owner: caller.clone(),
         created_at: now,
         created_by: caller,
         updated_at: None,
