@@ -93,8 +93,8 @@ pub async fn delete(store: &Store, name: &str) -> Result<(), UcError> {
         .await
 }
 
-/// Longest-prefix match, replacing
-/// `WHERE $1 LIKE (url || '%') ORDER BY LENGTH(url) DESC LIMIT 1`.
+/// The external location covering `path`, longest first. Matches on segment
+/// boundaries: `s3://b/org` covers `s3://b/org/x`, not `s3://b/org2/x`.
 ///
 /// Ties on url length were resolved arbitrarily by SQLite; broken by id here so
 /// the same path always resolves to the same location.
@@ -107,7 +107,7 @@ pub async fn find_by_path_prefix(
         .iter(EntityKind::ExternalLocation)
         .map(row_of)
         .collect::<Result<Vec<_>, _>>()?;
-    candidates.retain(|l| path.starts_with(&l.url));
+    candidates.retain(|l| super::location::is_within(path, &l.url));
     candidates.sort_by(|a, b| b.url.len().cmp(&a.url.len()).then_with(|| a.id.cmp(&b.id)));
     Ok(candidates.into_iter().next())
 }
