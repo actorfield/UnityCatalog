@@ -171,7 +171,7 @@ pub async fn authorize_path(
             ("table", false) => (Privilege::Select, "table"),
             ("table", true) => (Privilege::Modify, "table"),
             ("volume", false) => (Privilege::ReadVolume, "volume"),
-            ("volume", true) => (Privilege::Owner, "volume"),
+            ("volume", true) => (Privilege::WriteVolume, "volume"),
             ("registered model", false) => (Privilege::Execute, "registered model"),
             ("registered model", true) => (Privilege::Owner, "registered model"),
             // A staging table's credentials come from its own endpoint, for
@@ -183,16 +183,27 @@ pub async fn authorize_path(
                 )))
             }
         };
-        return if state
-            .authorizer
-            .authorize(user_id, o.id, privilege.clone())
-            .await?
-        {
+        // A volume write needs READ_VOLUME too, as upstream (OWNER implies
+        // both).
+        let volume_write = (o.kind, write) == ("volume", true);
+        let allowed = if volume_write {
+            super::helpers::can_write_volume(state, user_id, o.id).await?
+        } else {
+            state
+                .authorizer
+                .authorize(user_id, o.id, privilege.clone())
+                .await?
+        };
+        let needed = if volume_write {
+            "READ_VOLUME and WRITE_VOLUME"
+        } else {
+            privilege.as_casbin_str()
+        };
+        return if allowed {
             Ok(())
         } else {
             Err(UcError::permission_denied(format!(
-                "{} on the {what} at '{}' is required for path '{url}'",
-                privilege.as_casbin_str(),
+                "{needed} on the {what} at '{}' is required for path '{url}'",
                 o.url
             )))
         };

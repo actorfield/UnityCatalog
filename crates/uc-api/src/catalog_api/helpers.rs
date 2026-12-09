@@ -186,3 +186,22 @@ pub async fn filter_visible(
     }
     Ok(visible)
 }
+
+/// Whether `user_id` may write a volume's files: READ_VOLUME and WRITE_VOLUME,
+/// as upstream. OWNER and ALL_PRIVILEGES imply both.
+pub async fn can_write_volume(
+    state: &AppState,
+    user_id: Uuid,
+    volume_id: Uuid,
+) -> Result<bool, UcError> {
+    for privilege in [Privilege::ReadVolume, Privilege::WriteVolume] {
+        if !state
+            .authorizer
+            .authorize(user_id, volume_id, privilege)
+            .await?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}

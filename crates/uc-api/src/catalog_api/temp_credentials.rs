@@ -1,5 +1,5 @@
 use crate::{
-    catalog_api::helpers::{get_user, require_caller},
+    catalog_api::helpers::{can_write_volume, get_user, require_caller},
     catalog_api::locations::{authorize_path, validate_location},
     state::AppState,
 };
@@ -59,15 +59,17 @@ pub async fn volume_credentials(
 
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
-        let priv_needed = match req.operation {
-            uc_openapi::catalog::CredentialOperation::ReadVolume => Privilege::ReadVolume,
-            _ => Privilege::Owner,
+        let allowed = match req.operation {
+            uc_openapi::catalog::CredentialOperation::ReadVolume => {
+                state
+                    .authorizer
+                    .authorize(user.id, volume.id, Privilege::ReadVolume)
+                    .await?
+            }
+            // READ_VOLUME and WRITE_VOLUME (or OWNER, which implies both).
+            _ => can_write_volume(&state, user.id, volume.id).await?,
         };
-        if !state
-            .authorizer
-            .authorize(user.id, volume.id, priv_needed)
-            .await?
-        {
+        if !allowed {
             return Err(UcError::permission_denied(
                 "Insufficient privileges on volume",
             ));
