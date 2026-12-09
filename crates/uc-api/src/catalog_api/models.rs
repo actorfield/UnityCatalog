@@ -143,11 +143,13 @@ pub async fn list_models(
 
 pub async fn get_model(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path(full_name): Path<String>,
 ) -> Result<Json<RegisteredModelInfo>, UcError> {
     let (cat, sch, mdl) = split3(&full_name)?;
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let row = model::get_model_by_schema_and_name(&state.pool, schema.id, mdl).await?;
+    require_caller(&state, &claims, row.id, &[Privilege::Execute]).await?;
     let props = property::get_for_entity(&state.pool, row.id, "registered_model")
         .await
         .ok();
@@ -219,6 +221,8 @@ pub async fn create_version(
     let schema = schema::get_by_full_name(&state.pool, &req.catalog_name, &req.schema_name).await?;
     let model =
         model::get_model_by_schema_and_name(&state.pool, schema.id, &req.model_name).await?;
+    // Upstream's CREATE_MODEL_VERSION doesn't exist here yet; the owner may.
+    require_caller(&state, &claims, model.id, &[Privilege::Owner]).await?;
     let next_ver = model.max_version_number.unwrap_or(0) + 1;
     let id = Uuid::now_v7();
     let now = now_ms();
@@ -255,11 +259,13 @@ pub async fn create_version(
 
 pub async fn list_versions(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path(full_name): Path<String>,
 ) -> Result<Json<ListModelVersionsResponse>, UcError> {
     let (cat, sch, mdl) = split3(&full_name)?;
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let model = model::get_model_by_schema_and_name(&state.pool, schema.id, mdl).await?;
+    require_caller(&state, &claims, model.id, &[Privilege::Execute]).await?;
     let rows = model::list_versions(&state.pool, model.id).await?;
     let model_versions = rows
         .into_iter()
@@ -273,6 +279,7 @@ pub async fn list_versions(
 
 pub async fn get_version(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path((full_name, version)): Path<(String, String)>,
 ) -> Result<Json<ModelVersionInfo>, UcError> {
     let (cat, sch, mdl) = split3(&full_name)?;
@@ -281,6 +288,7 @@ pub async fn get_version(
     let ver: i32 = version
         .parse()
         .map_err(|_| UcError::invalid_argument("version must be an integer"))?;
+    require_caller(&state, &claims, model.id, &[Privilege::Execute]).await?;
     let row = model::get_version(&state.pool, model.id, ver).await?;
     Ok(Json(to_version_info(row, cat, sch, mdl)))
 }
@@ -317,6 +325,7 @@ pub async fn update_version(
 
 pub async fn delete_version(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path((full_name, version)): Path<(String, String)>,
 ) -> Result<StatusCode, UcError> {
     let (cat, sch, mdl) = split3(&full_name)?;
@@ -325,12 +334,14 @@ pub async fn delete_version(
     let ver: i32 = version
         .parse()
         .map_err(|_| UcError::invalid_argument("version must be an integer"))?;
+    require_caller(&state, &claims, model.id, &[Privilege::Owner]).await?;
     model::delete_version(&state.pool, model.id, ver).await?;
     Ok(StatusCode::OK)
 }
 
 pub async fn finalize_version(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path((full_name, version)): Path<(String, String)>,
     Json(req): Json<FinalizeModelVersion>,
 ) -> Result<Json<ModelVersionInfo>, UcError> {
@@ -340,6 +351,7 @@ pub async fn finalize_version(
     let ver: i32 = version
         .parse()
         .map_err(|_| UcError::invalid_argument("version must be an integer"))?;
+    require_caller(&state, &claims, model.id, &[Privilege::Owner]).await?;
     let row = model::get_version(&state.pool, model.id, ver).await?;
     // Update status via raw query
     let status_str = match req.status {

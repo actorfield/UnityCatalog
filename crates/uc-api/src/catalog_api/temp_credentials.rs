@@ -1,4 +1,7 @@
-use crate::{catalog_api::helpers::get_user, state::AppState};
+use crate::{
+    catalog_api::helpers::{get_user, require_caller},
+    state::AppState,
+};
 use axum::{extract::State, Extension, Json};
 use std::sync::Arc;
 use uc_auth::UcClaims;
@@ -77,7 +80,7 @@ pub async fn volume_credentials(
 
 pub async fn model_version_credentials(
     State(state): State<AppState>,
-    Extension(_claims): Extension<Arc<UcClaims>>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Json(req): Json<GenerateTemporaryModelVersionCredential>,
 ) -> Result<Json<TemporaryCredentials>, UcError> {
     use uc_db::repos::{model, schema};
@@ -92,9 +95,36 @@ pub async fn model_version_credentials(
             format!("Model version {} is out of range", req.version),
         )
     })?;
+    let op = to_internal_op(&req.operation);
+    let write = matches!(op, CredentialOperation::ReadWrite);
+    // As upstream: EXECUTE to read; to write, CREATE_MODEL_VERSION, which
+    // doesn't exist here yet, so the owner.
+    let needed = if write {
+        Privilege::Owner
+    } else {
+        Privilege::Execute
+    };
+    require_caller(&state, &claims, model.id, &[needed]).await?;
     let version = model::get_version(&state.pool, model.id, requested).await?;
+    // As upstream: write only while the version is being registered, read
+    // only once it is ready.
+    let status = version
+        .status
+        .as_deref()
+        .unwrap_or("MODEL_VERSION_STATUS_UNKNOWN");
+    let allowed = if write {
+        status == "PENDING_REGISTRATION"
+    } else {
+        status == "READY"
+    };
+    if !allowed {
+        return Err(UcError::invalid_argument(format!(
+            "cannot request {} credentials on a model version with status {status}",
+            if write { "read/write" } else { "read" }
+        )));
+    }
     let url = version.url.or(model.url).unwrap_or_default();
-    let ctx = build_ctx(&url, to_internal_op(&req.operation), None, &state).await?;
+    let ctx = build_ctx(&url, op, None, &state).await?;
     Ok(Json(state.credential_vendor.vend(&ctx).await?))
 }
 
