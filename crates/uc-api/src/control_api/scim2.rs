@@ -123,17 +123,20 @@ pub async fn update_user(
     let uid: Uuid = id
         .parse()
         .map_err(|_| UcError::invalid_argument("invalid user id"))?;
-    let state_str = if req.active.unwrap_or(true) {
-        "ENABLED"
-    } else {
-        "DISABLED"
-    };
+    // A PUT that leaves `active` out leaves the state alone: it used to
+    // re-enable a disabled user.
+    let state_str = req
+        .active
+        .map(|active| if active { "ENABLED" } else { "DISABLED" });
+    if state_str == Some("DISABLED") {
+        refuse_disabling_an_admin(&state, uid).await?;
+    }
     let row = user::update(
         &state.pool,
         uid,
         Some(&req.user_name),
         None,
-        Some(state_str),
+        state_str,
         chrono::Utc::now().timestamp_millis(),
     )
     .await?;
@@ -146,6 +149,22 @@ pub async fn update_user(
         active: Some(row.is_enabled()),
         external_id: row.external_id,
     }))
+}
+
+/// As for delete: a disabled metastore admin would leave no one able to
+/// manage the catalog, the caller included when it disables itself.
+async fn refuse_disabling_an_admin(state: &AppState, uid: Uuid) -> Result<(), UcError> {
+    if state.auth_enabled
+        && state
+            .authorizer
+            .authorize(uid, state.metastore_id, uc_types::Privilege::Owner)
+            .await?
+    {
+        return Err(UcError::invalid_argument(
+            "cannot disable a metastore admin",
+        ));
+    }
+    Ok(())
 }
 
 pub async fn delete_user(
@@ -201,6 +220,9 @@ pub async fn patch_user(
                 }
             }
         }
+    }
+    if new_state.as_deref() == Some("DISABLED") {
+        refuse_disabling_an_admin(&state, uid).await?;
     }
     let row = user::update(
         &state.pool,
