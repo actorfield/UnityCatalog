@@ -1,3 +1,4 @@
+use crate::catalog_api::locations::{authorize_location, LocationUse};
 use crate::{catalog_api::helpers::*, state::AppState};
 use axum::{
     extract::{Path, Query, State},
@@ -38,6 +39,10 @@ pub async fn create(
         require(&state, user.id, schema.id, Privilege::CreateVolume).await?;
     }
     validate_sql_name(&req.name)?;
+    // MANAGED or EXTERNAL, a location the caller names gets credentials later.
+    if let Some(ref loc) = req.storage_location {
+        authorize_location(&state, &claims, loc, LocationUse::Volume).await?;
+    }
     let id = Uuid::now_v7();
     let now = now_ms();
     // #1143: MANAGED volumes auto-derive storage_location from storage_root hierarchy

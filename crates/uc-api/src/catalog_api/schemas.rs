@@ -1,4 +1,5 @@
 use crate::catalog_api::helpers::*;
+use crate::catalog_api::locations::{authorize_location, LocationUse};
 use crate::state::AppState;
 use axum::{
     extract::{Path, Query, State},
@@ -31,6 +32,9 @@ pub async fn create(
         require(&state, user.id, catalog.id, Privilege::CreateSchema).await?;
     }
     validate_sql_name(&req.name)?;
+    if let Some(ref root) = req.storage_root {
+        authorize_location(&state, &claims, root, LocationUse::StorageRoot).await?;
+    }
     let id = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp_millis();
     let row = schema::create(

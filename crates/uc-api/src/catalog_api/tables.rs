@@ -1,3 +1,4 @@
+use crate::catalog_api::locations::{authorize_location, LocationUse};
 use crate::{catalog_api::helpers::*, state::AppState};
 use axum::{
     extract::{Path, Query, State},
@@ -106,7 +107,10 @@ pub async fn create(
             (table_id, Some(resolved_loc))
         }
         _ => {
-            // EXTERNAL / VIEW — use provided storage_location as-is
+            // EXTERNAL / VIEW: the caller names the location, so check it.
+            if let Some(ref loc) = req.storage_location {
+                authorize_location(&state, &claims, loc, LocationUse::Table).await?;
+            }
             (Uuid::now_v7(), req.storage_location.clone())
         }
     };

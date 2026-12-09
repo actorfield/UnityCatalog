@@ -11,6 +11,7 @@ use uc_openapi::catalog::{CatalogInfo, CreateCatalog, ListCatalogsResponse, Upda
 use uc_types::Privilege;
 use uuid::Uuid;
 
+use crate::catalog_api::locations::{authorize_location, LocationUse};
 use crate::{
     catalog_api::helpers::{get_user, validate_sql_name},
     state::AppState,
@@ -42,6 +43,9 @@ pub async fn create(
     }
 
     validate_sql_name(&req.name)?;
+    if let Some(ref root) = req.storage_root {
+        authorize_location(&state, &claims, root, LocationUse::StorageRoot).await?;
+    }
     let id = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp_millis();
     let creator = if state.auth_enabled {

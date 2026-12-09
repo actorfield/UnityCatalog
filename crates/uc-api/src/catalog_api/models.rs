@@ -42,8 +42,15 @@ pub async fn create_model(
     let id = Uuid::now_v7();
     let now = now_ms();
     // #1143: auto-derive model storage location from storage_root if not provided
+    // As upstream, a model's location is always derived: model-version
+    // credentials are vended for it, so a caller must not choose it.
     let model_storage = match req.storage_location {
-        Some(ref loc) => Some(loc.clone()),
+        Some(_) => {
+            return Err(UcError::invalid_argument(
+                "storage_location is not accepted for a registered model; \
+                 it is derived from the schema's or catalog's storage root",
+            ))
+        }
         None => match managed_storage::resolve_storage_root(
             &state.pool,
             &req.catalog_name,
