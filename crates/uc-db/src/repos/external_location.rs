@@ -4,7 +4,7 @@
 use crate::models::external_location::ExternalLocationRow;
 use crate::store::action::{Action, EntityKind};
 use crate::store::row::Row;
-use crate::store::Store;
+use crate::store::{Snapshot, Store};
 use uc_errors::{ErrorCode, UcError};
 use uuid::Uuid;
 
@@ -28,6 +28,7 @@ pub async fn create(
                     format!("External location '{}' already exists", row.name),
                 ));
             }
+            check_url_free(snap, &row.url, None)?;
             let body = serde_json::to_value(&row)
                 .map_err(|e| UcError::new(ErrorCode::Internal, e.to_string()))?;
             Ok((
@@ -93,6 +94,25 @@ pub async fn delete(store: &Store, name: &str) -> Result<(), UcError> {
         .await
 }
 
+fn trim(url: &str) -> &str {
+    url.trim_end_matches('/')
+}
+
+/// External locations may not overlap, or the location covering a path, and so
+/// the credential and grants that apply to it, would be a matter of length.
+fn check_url_free(snap: &Snapshot, url: &str, except: Option<Uuid>) -> Result<(), UcError> {
+    for v in snap.iter(EntityKind::ExternalLocation) {
+        let other = row_of(v)?;
+        if Some(other.id) != except && super::location::overlaps(url, &other.url) {
+            return Err(UcError::invalid_argument(format!(
+                "url '{url}' overlaps external location '{}' ('{}')",
+                other.name, other.url
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The external location covering `path`, longest first. Matches on segment
 /// boundaries: `s3://b/org` covers `s3://b/org/x`, not `s3://b/org2/x`.
 ///
@@ -147,6 +167,24 @@ pub async fn update(
                 row.name = target.to_string();
             }
             if let Some(u) = url {
+                if trim(u) != trim(&row.url) {
+                    check_url_free(snap, u, Some(row.id))?;
+                    // Moving a location in use would leave its securables
+                    // uncovered, and moving one over securables would hand
+                    // READ_FILES/WRITE_FILES holders paths they never had.
+                    for (which, path) in [("current", row.url.as_str()), ("new", u)] {
+                        if let Some(o) = super::location::overlapping_in(snap, path)
+                            .into_iter()
+                            .next()
+                        {
+                            return Err(UcError::invalid_argument(format!(
+                                "cannot change the url of external location '{}': its {which} url \
+                                 '{path}' overlaps the location of a {} ('{}')",
+                                row.name, o.kind, o.url
+                            )));
+                        }
+                    }
+                }
                 row.url = u.to_string();
             }
             if let Some(c) = comment {
