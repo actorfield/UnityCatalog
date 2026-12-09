@@ -1,11 +1,10 @@
 use anyhow::Context;
-use axum::Router;
 use clap::Parser;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 mod telemetry;
 
 use tracing::info;
-use uc_api::{catalog_api, control_api, delta_api, middleware::auth_middleware, state::AppState};
+use uc_api::state::AppState;
 use uc_auth::{AllowingAuthorizer, JwkSet, OidcConfig, UcAuthorizer};
 use uc_credentials::CloudCredentialVendor;
 use uc_db::{
@@ -278,18 +277,8 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // ── 9. Router assembly ────────────────────────────────────────────────────
-    let app = Router::new()
-        .merge(catalog_api::router(state.clone()))
-        .merge(control_api::router(state.clone()))
-        .merge(delta_api::router(state.clone()))
-        .route(
-            "/",
-            axum::routing::get(|| async { "Hello, Unity Catalog!" }),
-        )
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            auth_middleware,
-        ))
+    // /delta/v1 is not served: its handlers don't authorize the caller.
+    let app = uc_api::api_router(state.clone())
         // Outermost, so every request gets a span that the store and S3 spans
         // hang off. Without a parent span the store timings arrive orphaned and
         // cannot be attributed to a request.
