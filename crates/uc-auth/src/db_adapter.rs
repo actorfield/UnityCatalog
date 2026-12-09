@@ -355,4 +355,42 @@ mod tests {
             "g2 (catalog→schema) + g3 must survive a save_policy snapshot"
         );
     }
+
+    #[tokio::test]
+    async fn delete_cleanup_survives_restart() {
+        // A deleted object's grants and its link under the schema must be gone
+        // from the store, not just from the in-memory enforcer.
+        let pool = fresh_store().await;
+        let (user, other) = (Uuid::now_v7(), Uuid::now_v7());
+        let (schema, table, kept) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+
+        let auth1 = UcAuthorizer::new_with_db(pool.clone()).await.unwrap();
+        auth1.add_hierarchy_child(schema, table).await.unwrap();
+        auth1.add_hierarchy_child(schema, kept).await.unwrap();
+        auth1.grant(user, schema, Privilege::Select).await.unwrap();
+        auth1.grant(other, table, Privilege::Owner).await.unwrap();
+        auth1.grant(other, kept, Privilege::Owner).await.unwrap();
+
+        auth1.remove_grants_on_resource(table).await.unwrap();
+        auth1.remove_hierarchy_children(table).await.unwrap();
+
+        let auth2 = UcAuthorizer::new_with_db(pool.clone()).await.unwrap();
+        assert!(auth2
+            .list_grants_on_resource(table)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(!auth2
+            .authorize(user, table, Privilege::Select)
+            .await
+            .unwrap());
+        assert!(auth2
+            .authorize(user, kept, Privilege::Select)
+            .await
+            .unwrap());
+        assert!(auth2
+            .authorize(other, kept, Privilege::Owner)
+            .await
+            .unwrap());
+    }
 }

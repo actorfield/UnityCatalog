@@ -34,7 +34,13 @@ pub trait Authorizer: Send + Sync {
         privilege: Privilege,
     ) -> Result<(), UcError>;
     async fn add_hierarchy_child(&self, parent: Uuid, child: Uuid) -> Result<(), UcError>;
+    /// Remove `resource`'s own link to its parent (the `g2` rows where it is
+    /// the child). Despite the name, it does not touch the resource's children.
     async fn remove_hierarchy_children(&self, resource: Uuid) -> Result<(), UcError>;
+    /// Remove every grant (`p` row) on `resource`, for every principal. Used
+    /// when the resource is deleted, so the policy store does not keep rows for
+    /// objects that no longer exist.
+    async fn remove_grants_on_resource(&self, resource: Uuid) -> Result<(), UcError>;
     /// List all privileges a principal has on a specific resource.
     async fn list_privileges(
         &self,
@@ -247,13 +253,31 @@ impl Authorizer for UcAuthorizer {
 
     async fn remove_hierarchy_children(&self, resource: Uuid) -> Result<(), UcError> {
         let mut enforcer = self.enforcer.write().await;
+        // Filtered, not `remove_named_grouping_policy`: that removes one exact
+        // rule, and `[resource, ""]` never matched the stored
+        // `[resource, parent]`, so the link was never removed.
         enforcer
-            .remove_named_grouping_policy("g2", vec![resource.to_string(), "".to_string()])
+            .remove_filtered_named_grouping_policy("g2", 0, vec![resource.to_string()])
             .await
             .map_err(|e| {
                 UcError::new(
                     ErrorCode::Internal,
                     format!("Casbin remove hierarchy failed: {}", e),
+                )
+            })?;
+        Ok(())
+    }
+
+    async fn remove_grants_on_resource(&self, resource: Uuid) -> Result<(), UcError> {
+        let mut enforcer = self.enforcer.write().await;
+        // `p = sub, obj, act`: field 1 is the object.
+        enforcer
+            .remove_filtered_policy(1, vec![resource.to_string()])
+            .await
+            .map_err(|e| {
+                UcError::new(
+                    ErrorCode::Internal,
+                    format!("Casbin remove grants failed: {}", e),
                 )
             })?;
         Ok(())
@@ -335,6 +359,9 @@ impl Authorizer for AllowingAuthorizer {
         Ok(())
     }
     async fn remove_hierarchy_children(&self, _r: Uuid) -> Result<(), UcError> {
+        Ok(())
+    }
+    async fn remove_grants_on_resource(&self, _r: Uuid) -> Result<(), UcError> {
         Ok(())
     }
     // No-auth mode has no policy data — return empty rather than fabricating OWNER grants
@@ -632,6 +659,52 @@ mod tests {
             .authorize(other, schema, Privilege::Select)
             .await
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn remove_hierarchy_children_unlinks_resource_from_parent() {
+        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let user = Uuid::now_v7();
+        let schema = Uuid::now_v7();
+        let table = Uuid::now_v7();
+        let sibling = Uuid::now_v7();
+        auth.add_hierarchy_child(schema, table).await.unwrap();
+        auth.add_hierarchy_child(schema, sibling).await.unwrap();
+        auth.grant(user, schema, Privilege::Select).await.unwrap();
+        assert!(auth
+            .authorize(user, table, Privilege::Select)
+            .await
+            .unwrap());
+
+        auth.remove_hierarchy_children(table).await.unwrap();
+        // The removed child no longer inherits from the schema ...
+        assert!(!auth
+            .authorize(user, table, Privilege::Select)
+            .await
+            .unwrap());
+        // ... and its sibling's link is untouched.
+        assert!(auth
+            .authorize(user, sibling, Privilege::Select)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn remove_grants_on_resource_drops_only_that_resources_rows() {
+        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let (p1, p2) = (Uuid::now_v7(), Uuid::now_v7());
+        let (gone, kept) = (Uuid::now_v7(), Uuid::now_v7());
+        auth.grant(p1, gone, Privilege::Owner).await.unwrap();
+        auth.grant(p2, gone, Privilege::Select).await.unwrap();
+        auth.grant(p1, kept, Privilege::Select).await.unwrap();
+
+        auth.remove_grants_on_resource(gone).await.unwrap();
+        assert!(auth.list_grants_on_resource(gone).await.unwrap().is_empty());
+        assert!(!auth.authorize(p1, gone, Privilege::Owner).await.unwrap());
+        assert!(auth.authorize(p1, kept, Privilege::Select).await.unwrap());
+        // The g3 privilege hierarchy (also casbin rows) survives.
+        auth.grant(p2, kept, Privilege::Owner).await.unwrap();
+        assert!(auth.authorize(p2, kept, Privilege::Modify).await.unwrap());
     }
 
     // ── ABAC capability ───────────────────────────────────────────────────────
