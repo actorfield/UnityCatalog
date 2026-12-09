@@ -1,4 +1,4 @@
-use crate::catalog_api::locations::{authorize_location, LocationUse};
+use crate::catalog_api::locations::{authorize_location, claim, LocationUse};
 use crate::{catalog_api::helpers::*, state::AppState};
 use axum::{
     extract::{Path, Query, State},
@@ -76,7 +76,8 @@ pub async fn create(
         updated_by: None,
         volume_type: format!("{:?}", req.volume_type).to_uppercase(),
     };
-    let created = volume::create(&state.pool, &row).await?;
+    let claim = claim(&state, req.storage_location.as_deref());
+    let created = volume::create_claiming(&state.pool, &row, claim).await?;
     if let Some(ref props) = req.properties {
         property::replace(&state.pool, id, "volume", props).await?;
     }

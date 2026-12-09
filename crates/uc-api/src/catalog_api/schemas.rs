@@ -1,5 +1,5 @@
 use crate::catalog_api::helpers::*;
-use crate::catalog_api::locations::{authorize_location, LocationUse};
+use crate::catalog_api::locations::{authorize_location, claim, LocationUse};
 use crate::state::AppState;
 use axum::{
     extract::{Path, Query, State},
@@ -37,7 +37,7 @@ pub async fn create(
     }
     let id = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp_millis();
-    let row = schema::create(
+    let row = schema::create_claiming(
         &state.pool,
         id,
         catalog.id,
@@ -47,6 +47,7 @@ pub async fn create(
         auth_sub(&state, &claims),
         req.storage_root.as_deref(),
         now,
+        claim(&state, req.storage_root.as_deref()),
     )
     .await?;
     if let Some(ref props) = req.properties {

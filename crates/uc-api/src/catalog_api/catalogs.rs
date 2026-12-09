@@ -11,7 +11,7 @@ use uc_openapi::catalog::{CatalogInfo, CreateCatalog, ListCatalogsResponse, Upda
 use uc_types::Privilege;
 use uuid::Uuid;
 
-use crate::catalog_api::locations::{authorize_location, LocationUse};
+use crate::catalog_api::locations::{authorize_location, claim, LocationUse};
 use crate::{
     catalog_api::helpers::{get_user, validate_sql_name},
     state::AppState,
@@ -54,7 +54,7 @@ pub async fn create(
         None
     };
 
-    let row = catalog::create(
+    let row = catalog::create_claiming(
         &state.pool,
         id,
         &req.name,
@@ -63,6 +63,7 @@ pub async fn create(
         creator,
         req.storage_root.as_deref(),
         now,
+        claim(&state, req.storage_root.as_deref()),
     )
     .await?;
 

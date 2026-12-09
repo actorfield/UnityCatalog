@@ -1,4 +1,4 @@
-use crate::catalog_api::locations::{authorize_location, LocationUse};
+use crate::catalog_api::locations::{authorize_location, claim, LocationUse};
 use crate::{catalog_api::helpers::*, state::AppState};
 use axum::{
     extract::{Path, Query, State},
@@ -141,7 +141,12 @@ pub async fn create(
         uniform_iceberg_converted_delta_version: None,
         uniform_iceberg_converted_delta_timestamp: None,
     };
-    let created = table::create(&state.pool, &row).await?;
+    // A location the caller named is re-checked inside the commit.
+    let claim = match req.table_type {
+        TableType::Managed => None,
+        _ => claim(&state, req.storage_location.as_deref()),
+    };
+    let created = table::create_claiming(&state.pool, &row, claim).await?;
     // Insert columns
     if let Some(ref cols) = req.columns {
         let col_rows: Vec<ColumnRow> = cols

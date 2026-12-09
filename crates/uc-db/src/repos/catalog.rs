@@ -28,6 +28,34 @@ pub async fn create(
     storage_root: Option<&str>,
     created_at: i64,
 ) -> Result<CatalogRow, UcError> {
+    create_claiming(
+        store,
+        id,
+        name,
+        comment,
+        owner,
+        created_by,
+        storage_root,
+        created_at,
+        None,
+    )
+    .await
+}
+
+/// [`create`], re-checking inside the commit that `claim`, a storage root the
+/// caller chose, is still free (see `location::check_claim`).
+#[allow(clippy::too_many_arguments)]
+pub async fn create_claiming(
+    store: &Store,
+    id: Uuid,
+    name: &str,
+    comment: Option<&str>,
+    owner: Option<&str>,
+    created_by: Option<&str>,
+    storage_root: Option<&str>,
+    created_at: i64,
+    claim: Option<&str>,
+) -> Result<CatalogRow, UcError> {
     let row = CatalogRow {
         id,
         name: name.to_string(),
@@ -43,6 +71,9 @@ pub async fn create(
 
     store
         .commit("CREATE CATALOG", |snap| {
+            if let Some(url) = claim {
+                super::location::check_claim(snap, url)?;
+            }
             // Re-evaluated on every attempt. This is where the UNIQUE(name)
             // constraint now lives, and why a lost race must re-run rather
             // than blindly retry the PUT.

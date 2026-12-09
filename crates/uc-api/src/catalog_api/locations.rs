@@ -4,6 +4,7 @@
 //! credentials vended for that location later. So the location is checked when
 //! it is set, as upstream does: it must not overlap another securable's data,
 //! and the caller needs a privilege on the external location that covers it.
+//! That holds for the metastore admin too.
 
 use std::sync::Arc;
 
@@ -38,8 +39,8 @@ impl LocationUse {
 }
 
 /// Reject paths whose meaning could change between here and the object store:
-/// `.` or `..` segments, empty segments, a query or fragment, backslashes and
-/// control characters.
+/// `.` or `..` segments, empty segments, a query or fragment, percent-escapes
+/// (Hadoop decodes `%2F` into a `/`), backslashes and control characters.
 pub fn validate_location(url: &str) -> Result<(), UcError> {
     let bad = |why: &str| {
         Err(UcError::invalid_argument(format!(
@@ -54,6 +55,9 @@ pub fn validate_location(url: &str) -> Result<(), UcError> {
     }
     if url.contains(['?', '#']) {
         return bad("it contains a query or fragment");
+    }
+    if url.contains('%') {
+        return bad("it contains a percent-escape");
     }
     // After "scheme://" comes the authority (bucket), which may be empty for
     // file:///; then the path. Without a scheme it's a plain path.
@@ -89,31 +93,13 @@ pub async fn authorize_location(
         return Ok(());
     }
 
-    if let Some(owner) = location::find_overlap(&state.pool, url).await {
-        return Err(UcError::permission_denied(format!(
-            "storage location '{url}' overlaps the location of an existing {} ('{}')",
-            owner.kind, owner.url
-        )));
-    }
-    if let Some(name) = location::external_location_below(&state.pool, url).await {
-        return Err(UcError::permission_denied(format!(
-            "storage location '{url}' contains external location '{name}'"
-        )));
-    }
+    // Checked again inside the commit (see [`claim`]); this early check
+    // reports the conflict before any other work.
+    location::check_claim_now(&state.pool, url).await?;
 
+    // No exception for the metastore admin: it holds these privileges like
+    // anyone else, by grant.
     let user = get_user(state, &claims.sub).await?;
-    // A metastore admin can grant itself any privilege on any external
-    // location, so requiring one here would only add a step. It also lets an
-    // operator set a catalog's storage root before the external location
-    // covering it exists.
-    if state
-        .authorizer
-        .authorize(user.id, state.metastore_id, Privilege::Owner)
-        .await?
-    {
-        return Ok(());
-    }
-
     match external_location::find_by_path_prefix(&state.pool, url).await? {
         Some(loc) => {
             let privilege = usage.privilege();
@@ -141,6 +127,13 @@ pub async fn authorize_location(
         // allowed. No credential can be vended for it (there is no role).
         None => Ok(()),
     }
+}
+
+/// The location to re-check inside the store commit that creates the
+/// securable, so two concurrent creates cannot both claim one path. `None`
+/// when authorization is off, where only the syntax is checked.
+pub fn claim<'a>(state: &AppState, url: Option<&'a str>) -> Option<&'a str> {
+    url.filter(|_| state.auth_enabled)
 }
 
 #[cfg(test)]
@@ -175,6 +168,8 @@ mod tests {
             "s3://bucket/org\\..\\other",
             "s3://bucket/org/\nx",
             "/tmp/../etc",
+            "s3://bucket/org/t%2F..%2Fother",
+            "s3://bucket/org/t%2fx",
         ] {
             assert!(validate_location(bad).is_err(), "{bad:?}");
         }
