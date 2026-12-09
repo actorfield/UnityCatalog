@@ -61,6 +61,62 @@ pub async fn require(
     Ok(())
 }
 
+/// Require any one of several privileges on a resource, e.g. `[Owner, Manage]`.
+pub async fn require_any(
+    state: &AppState,
+    principal: Uuid,
+    resource: Uuid,
+    privileges: &[Privilege],
+) -> Result<(), UcError> {
+    if !state
+        .authorizer
+        .authorize_any(principal, resource, privileges)
+        .await?
+    {
+        return Err(UcError::permission_denied(format!(
+            "Insufficient privileges on {}",
+            resource
+        )));
+    }
+    Ok(())
+}
+
+/// The check `get` and `list` share for a table, volume or function: the
+/// object's read privilege (`SELECT` / `READ_VOLUME` / `EXECUTE`), or `MANAGE`,
+/// held directly or inherited from the schema or catalog. OWNER implies both.
+///
+/// There is no `USE_CATALOG` / `USE_SCHEMA` gate: this server is deliberately
+/// looser than upstream Unity Catalog here until that migration lands
+/// (actorfield/UnityCatalog#21).
+pub fn view_privileges(read: Privilege) -> [Privilege; 2] {
+    [read, Privilege::Manage]
+}
+
+/// Authorize the caller to read one object's metadata. A denial is 403
+/// PERMISSION_DENIED, as upstream, not 404: clients such as Spark's connector
+/// read 404 as "no such table" and would then try to create it.
+pub async fn require_view(
+    state: &AppState,
+    claims: &UcClaims,
+    resource: Uuid,
+    read: Privilege,
+) -> Result<(), UcError> {
+    if !state.auth_enabled {
+        return Ok(());
+    }
+    let user = get_user(state, &claims.sub).await?;
+    require_any(state, user.id, resource, &view_privileges(read)).await
+}
+
+/// Forget a deleted table, volume or function in the policy store: every
+/// grant on it, and its link under the schema. Ids are never reused, so the
+/// rows are not a hole, but without this the store grows with rows for objects
+/// that no longer exist.
+pub async fn remove_authorizations(state: &AppState, resource: Uuid) -> Result<(), UcError> {
+    state.authorizer.remove_grants_on_resource(resource).await?;
+    state.authorizer.remove_hierarchy_children(resource).await
+}
+
 pub fn auth_sub<'a>(state: &AppState, claims: &'a UcClaims) -> Option<&'a str> {
     if state.auth_enabled {
         Some(claims.sub.as_str())
@@ -118,11 +174,11 @@ pub async fn filter_visible(
     };
     let mut visible = Vec::new();
     for (id, _) in resource_ids {
-        // OWNER is implied by the privilege hierarchy, so the single view
-        // privilege (e.g. SELECT / READ_VOLUME) is enough to make it visible.
+        // OWNER is implied by the privilege hierarchy, so the view privilege
+        // (e.g. SELECT / READ_VOLUME) or MANAGE is enough to make it visible.
         if state
             .authorizer
-            .authorize(principal, id, view_priv.clone())
+            .authorize_any(principal, id, &view_privileges(view_priv.clone()))
             .await?
         {
             visible.push(id);

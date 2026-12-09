@@ -168,16 +168,14 @@ pub async fn list(
 
 pub async fn get(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path(full_name): Path<String>,
 ) -> Result<Json<FunctionInfo>, UcError> {
     let (cat, sch, func) = split3(&full_name)?;
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let row = function::get_by_schema_and_name(&state.pool, schema.id, func).await?;
-    let (input, _ret) = function::get_params(&state.pool, row.id).await?;
-    let props = property::get_for_entity(&state.pool, row.id, "function")
-        .await
-        .ok();
-    Ok(Json(to_function_info(row, cat, sch, input, props)))
+    require_view(&state, &claims, row.id, Privilege::Execute).await?;
+    function_info(&state, row, cat, sch).await
 }
 
 pub async fn delete(
@@ -190,11 +188,31 @@ pub async fn delete(
     let existing = function::get_by_schema_and_name(&state.pool, schema.id, func).await?;
     if state.auth_enabled {
         let user = get_user(&state, &claims.sub).await?;
-        require(&state, user.id, existing.id, Privilege::Owner).await?;
+        require_any(
+            &state,
+            user.id,
+            existing.id,
+            &[Privilege::Owner, Privilege::Manage],
+        )
+        .await?;
     }
     property::delete_for_entity(&state.pool, existing.id, "function").await?;
     function::delete(&state.pool, existing.id).await?;
+    remove_authorizations(&state, existing.id).await?;
     Ok(StatusCode::OK)
+}
+
+async fn function_info(
+    state: &AppState,
+    row: FunctionRow,
+    cat: &str,
+    sch: &str,
+) -> Result<Json<FunctionInfo>, UcError> {
+    let (input, _ret) = function::get_params(&state.pool, row.id).await?;
+    let props = property::get_for_entity(&state.pool, row.id, "function")
+        .await
+        .ok();
+    Ok(Json(to_function_info(row, cat, sch, input, props)))
 }
 
 fn parse_col_type_name(s: &str) -> Option<ColumnTypeName> {

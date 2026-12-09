@@ -152,7 +152,7 @@ pub async fn update(
 
     if state.auth_enabled {
         let caller = get_user(&state, &claims.sub).await?;
-        // Only an OWNER may manage a securable's grants (Databricks delegation:
+        // An OWNER may manage a securable's grants (Databricks delegation:
         // "only the owner can grant"). OWNER cascades through the object
         // hierarchy, so a catalog/schema owner can grant on children. Metastore
         // admins (OWNER on the metastore) may manage grants on ANY securable --
@@ -167,9 +167,28 @@ pub async fn update(
             .authorize(caller.id, state.metastore_id, Privilege::Owner)
             .await?;
         if !is_owner && !is_metastore_admin {
-            return Err(UcError::permission_denied(
-                "OWNER privilege required to manage permissions",
-            ));
+            // MANAGE also lets a caller change grants, as upstream, but not
+            // ownership: granting or revoking OWNER would let a manager make
+            // themselves owner, or take the object from its owner.
+            let is_manager = state
+                .authorizer
+                .authorize(caller.id, resource_id, Privilege::Manage)
+                .await?;
+            if !is_manager {
+                return Err(UcError::permission_denied(
+                    "OWNER or MANAGE privilege required to manage permissions",
+                ));
+            }
+            let owner = Privilege::Owner.as_casbin_str();
+            if req
+                .changes
+                .iter()
+                .any(|c| c.add.iter().chain(c.remove.iter()).any(|p| p == owner))
+            {
+                return Err(UcError::permission_denied(
+                    "OWNER privilege required to grant or revoke OWNER",
+                ));
+            }
         }
     }
 

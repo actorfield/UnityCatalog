@@ -143,11 +143,13 @@ pub async fn list(
 
 pub async fn get(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path(full_name): Path<String>,
 ) -> Result<Json<VolumeInfo>, UcError> {
     let (cat, sch, vol) = split3(&full_name)?;
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let row = volume::get_by_schema_and_name(&state.pool, schema.id, vol).await?;
+    require_view(&state, &claims, row.id, Privilege::ReadVolume).await?;
     let props = property::get_for_entity(&state.pool, row.id, "volume")
         .await
         .ok();
@@ -165,7 +167,13 @@ pub async fn update(
     let existing = volume::get_by_schema_and_name(&state.pool, schema.id, vol).await?;
     if state.auth_enabled {
         let user = get_user(&state, &claims.sub).await?;
-        require(&state, user.id, existing.id, Privilege::Owner).await?;
+        require_any(
+            &state,
+            user.id,
+            existing.id,
+            &[Privilege::Owner, Privilege::Manage],
+        )
+        .await?;
     }
     let row = volume::update(
         &state.pool,
@@ -196,14 +204,17 @@ pub async fn delete(
     let existing = volume::get_by_schema_and_name(&state.pool, schema.id, vol).await?;
     if state.auth_enabled {
         let user = get_user(&state, &claims.sub).await?;
-        require(&state, user.id, existing.id, Privilege::Owner).await?;
-    }
-    state
-        .authorizer
-        .remove_hierarchy_children(existing.id)
+        require_any(
+            &state,
+            user.id,
+            existing.id,
+            &[Privilege::Owner, Privilege::Manage],
+        )
         .await?;
+    }
     property::delete_for_entity(&state.pool, existing.id, "volume").await?;
     volume::delete(&state.pool, existing.id).await?;
+    remove_authorizations(&state, existing.id).await?;
     Ok(StatusCode::OK)
 }
 
