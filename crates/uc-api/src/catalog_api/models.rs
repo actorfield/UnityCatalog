@@ -122,7 +122,7 @@ pub async fn list_models(
             &state,
             principal,
             rows.iter().map(|r| (r.id, ())).collect(),
-            Privilege::Select,
+            Privilege::Execute,
         )
         .await?
         .into_iter()
