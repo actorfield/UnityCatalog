@@ -106,7 +106,7 @@ pub async fn authorize_location(
 
     // No exception for the metastore admin: it holds these privileges like
     // anyone else, by grant.
-    let user = get_user(state, &claims.sub).await?;
+    let user = get_user(state, claims).await?;
     match external_location::find_by_path_prefix(&state.pool, url).await? {
         Some(loc) => {
             let privilege = usage.privilege();

@@ -33,7 +33,7 @@ pub async fn create(
     Json(req): Json<CreateExternalLocation>,
 ) -> Result<Json<ExternalLocationInfo>, UcError> {
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(
             &state,
             user.id,
@@ -46,7 +46,7 @@ pub async fn create(
     let cred = credential::get_by_name(&state.pool, &req.credential_name).await?;
     // Also require OWNER or CREATE_EXTERNAL_LOCATION on the referenced credential
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(&state, user.id, cred.id, Privilege::CreateExternalLocation).await?;
     }
     let id = Uuid::now_v7();
@@ -64,7 +64,7 @@ pub async fn create(
     };
     let created = external_location::create(&state.pool, &row).await?;
     if state.auth_enabled {
-        if let Ok(user) = get_user(&state, &claims.sub).await {
+        if let Ok(user) = get_user(&state, &claims).await {
             state
                 .authorizer
                 .grant(user.id, id, Privilege::Owner)
@@ -121,7 +121,7 @@ pub async fn update(
         validate_location(url)?;
     }
     let user = if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(&state, user.id, existing.id, Privilege::Owner).await?;
         Some(user)
     } else {
@@ -167,7 +167,7 @@ pub async fn delete(
 ) -> Result<StatusCode, UcError> {
     if state.auth_enabled {
         let existing = external_location::get_by_name(&state.pool, &name).await?;
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(&state, user.id, existing.id, Privilege::Owner).await?;
     }
     external_location::delete(&state.pool, &name).await?;

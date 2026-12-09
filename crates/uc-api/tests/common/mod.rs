@@ -282,12 +282,8 @@ impl RbacApp {
             config_dir,
             Some(oidc),
         );
-        let app = Router::new()
-            .merge(catalog_api::router(state.clone()))
-            .layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                auth_middleware,
-            ));
+        // Exactly what the server serves.
+        let app = uc_api::api_router(state);
         Self {
             app,
             pool,

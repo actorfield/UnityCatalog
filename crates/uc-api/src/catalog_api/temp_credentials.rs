@@ -1,5 +1,5 @@
 use crate::{
-    catalog_api::helpers::get_user,
+    catalog_api::helpers::{get_user, require_caller},
     catalog_api::locations::{authorize_path, validate_location},
     state::AppState,
 };
@@ -23,7 +23,7 @@ pub async fn table_credentials(
     let table = table::get_by_id(&state.pool, req.table_id).await?;
 
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         let priv_needed = match req.operation {
             uc_openapi::catalog::CredentialOperation::Read => Privilege::Select,
             _ => Privilege::Modify,
@@ -58,7 +58,7 @@ pub async fn volume_credentials(
     let volume = volume::get_by_id(&state.pool, req.volume_id).await?;
 
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         let priv_needed = match req.operation {
             uc_openapi::catalog::CredentialOperation::ReadVolume => Privilege::ReadVolume,
             _ => Privilege::Owner,
@@ -81,7 +81,7 @@ pub async fn volume_credentials(
 
 pub async fn model_version_credentials(
     State(state): State<AppState>,
-    Extension(_claims): Extension<Arc<UcClaims>>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Json(req): Json<GenerateTemporaryModelVersionCredential>,
 ) -> Result<Json<TemporaryCredentials>, UcError> {
     use uc_db::repos::{model, schema};
@@ -96,9 +96,36 @@ pub async fn model_version_credentials(
             format!("Model version {} is out of range", req.version),
         )
     })?;
+    let op = to_internal_op(&req.operation);
+    let write = matches!(op, CredentialOperation::ReadWrite);
+    // As upstream: EXECUTE to read; to write, CREATE_MODEL_VERSION, which
+    // doesn't exist here yet, so the owner.
+    let needed = if write {
+        Privilege::Owner
+    } else {
+        Privilege::Execute
+    };
+    require_caller(&state, &claims, model.id, &[needed]).await?;
     let version = model::get_version(&state.pool, model.id, requested).await?;
+    // As upstream: write only while the version is being registered, read
+    // only once it is ready.
+    let status = version
+        .status
+        .as_deref()
+        .unwrap_or("MODEL_VERSION_STATUS_UNKNOWN");
+    let allowed = if write {
+        status == "PENDING_REGISTRATION"
+    } else {
+        status == "READY"
+    };
+    if !allowed {
+        return Err(UcError::invalid_argument(format!(
+            "cannot request {} credentials on a model version with status {status}",
+            if write { "read/write" } else { "read" }
+        )));
+    }
     let url = version.url.or(model.url).unwrap_or_default();
-    let ctx = build_ctx(&url, to_internal_op(&req.operation), None, &state).await?;
+    let ctx = build_ctx(&url, op, None, &state).await?;
     Ok(Json(state.credential_vendor.vend(&ctx).await?))
 }
 
@@ -110,7 +137,7 @@ pub async fn path_credentials(
 ) -> Result<Json<TemporaryCredentials>, UcError> {
     validate_location(&req.url)?;
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         let write = !matches!(
             req.operation,
             uc_openapi::catalog::CredentialOperation::Read

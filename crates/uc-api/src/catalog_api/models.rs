@@ -35,7 +35,7 @@ pub async fn create_model(
 ) -> Result<Json<RegisteredModelInfo>, UcError> {
     let schema = schema::get_by_full_name(&state.pool, &req.catalog_name, &req.schema_name).await?;
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(&state, user.id, schema.id, Privilege::CreateModel).await?;
     }
     validate_sql_name(&req.name)?;
@@ -82,7 +82,7 @@ pub async fn create_model(
         property::replace(&state.pool, id, "registered_model", props).await?;
     }
     if state.auth_enabled {
-        if let Ok(user) = get_user(&state, &claims.sub).await {
+        if let Ok(user) = get_user(&state, &claims).await {
             state
                 .authorizer
                 .grant(user.id, id, Privilege::Owner)
@@ -120,7 +120,7 @@ pub async fn list_models(
         model::list_models(&state.pool, schema.id, params.page_token.as_deref(), max).await?;
     // #1105: filter to only models the caller can see when auth is enabled
     let principal = if state.auth_enabled {
-        get_user(&state, &claims.sub).await.ok().map(|u| u.id)
+        get_user(&state, &claims).await.ok().map(|u| u.id)
     } else {
         None
     };
@@ -129,7 +129,7 @@ pub async fn list_models(
             &state,
             principal,
             rows.iter().map(|r| (r.id, ())).collect(),
-            Privilege::Select,
+            Privilege::Execute,
         )
         .await?
         .into_iter()
@@ -150,11 +150,13 @@ pub async fn list_models(
 
 pub async fn get_model(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path(full_name): Path<String>,
 ) -> Result<Json<RegisteredModelInfo>, UcError> {
     let (cat, sch, mdl) = split3(&full_name)?;
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let row = model::get_model_by_schema_and_name(&state.pool, schema.id, mdl).await?;
+    require_caller(&state, &claims, row.id, &[Privilege::Execute]).await?;
     let props = property::get_for_entity(&state.pool, row.id, "registered_model")
         .await
         .ok();
@@ -171,7 +173,7 @@ pub async fn update_model(
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let existing = model::get_model_by_schema_and_name(&state.pool, schema.id, mdl).await?;
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(&state, user.id, existing.id, Privilege::Owner).await?;
     }
     let now = now_ms();
@@ -210,7 +212,7 @@ pub async fn delete_model(
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let existing = model::get_model_by_schema_and_name(&state.pool, schema.id, mdl).await?;
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(&state, user.id, existing.id, Privilege::Owner).await?;
     }
     property::delete_for_entity(&state.pool, existing.id, "registered_model").await?;
@@ -226,6 +228,8 @@ pub async fn create_version(
     let schema = schema::get_by_full_name(&state.pool, &req.catalog_name, &req.schema_name).await?;
     let model =
         model::get_model_by_schema_and_name(&state.pool, schema.id, &req.model_name).await?;
+    // Upstream's CREATE_MODEL_VERSION doesn't exist here yet; the owner may.
+    require_caller(&state, &claims, model.id, &[Privilege::Owner]).await?;
     let next_ver = model.max_version_number.unwrap_or(0) + 1;
     let id = Uuid::now_v7();
     let now = now_ms();
@@ -262,11 +266,13 @@ pub async fn create_version(
 
 pub async fn list_versions(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path(full_name): Path<String>,
 ) -> Result<Json<ListModelVersionsResponse>, UcError> {
     let (cat, sch, mdl) = split3(&full_name)?;
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let model = model::get_model_by_schema_and_name(&state.pool, schema.id, mdl).await?;
+    require_caller(&state, &claims, model.id, &[Privilege::Execute]).await?;
     let rows = model::list_versions(&state.pool, model.id).await?;
     let model_versions = rows
         .into_iter()
@@ -280,6 +286,7 @@ pub async fn list_versions(
 
 pub async fn get_version(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path((full_name, version)): Path<(String, String)>,
 ) -> Result<Json<ModelVersionInfo>, UcError> {
     let (cat, sch, mdl) = split3(&full_name)?;
@@ -288,6 +295,7 @@ pub async fn get_version(
     let ver: i32 = version
         .parse()
         .map_err(|_| UcError::invalid_argument("version must be an integer"))?;
+    require_caller(&state, &claims, model.id, &[Privilege::Execute]).await?;
     let row = model::get_version(&state.pool, model.id, ver).await?;
     Ok(Json(to_version_info(row, cat, sch, mdl)))
 }
@@ -306,7 +314,7 @@ pub async fn update_version(
         .map_err(|_| UcError::invalid_argument("version must be an integer"))?;
     let row = model::get_version(&state.pool, model.id, ver).await?;
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(&state, user.id, model.id, Privilege::Owner).await?;
     }
     let now = now_ms();
@@ -324,6 +332,7 @@ pub async fn update_version(
 
 pub async fn delete_version(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path((full_name, version)): Path<(String, String)>,
 ) -> Result<StatusCode, UcError> {
     let (cat, sch, mdl) = split3(&full_name)?;
@@ -332,12 +341,14 @@ pub async fn delete_version(
     let ver: i32 = version
         .parse()
         .map_err(|_| UcError::invalid_argument("version must be an integer"))?;
+    require_caller(&state, &claims, model.id, &[Privilege::Owner]).await?;
     model::delete_version(&state.pool, model.id, ver).await?;
     Ok(StatusCode::OK)
 }
 
 pub async fn finalize_version(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path((full_name, version)): Path<(String, String)>,
     Json(req): Json<FinalizeModelVersion>,
 ) -> Result<Json<ModelVersionInfo>, UcError> {
@@ -347,6 +358,7 @@ pub async fn finalize_version(
     let ver: i32 = version
         .parse()
         .map_err(|_| UcError::invalid_argument("version must be an integer"))?;
+    require_caller(&state, &claims, model.id, &[Privilege::Owner]).await?;
     let row = model::get_version(&state.pool, model.id, ver).await?;
     // Update status via raw query
     let status_str = match req.status {

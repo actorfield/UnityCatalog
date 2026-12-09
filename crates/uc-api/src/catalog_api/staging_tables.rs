@@ -20,7 +20,7 @@ pub async fn create(
     let schema = schema::get_by_full_name(&state.pool, &req.catalog_name, &req.schema_name).await?;
 
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(&state, user.id, schema.id, Privilege::CreateTable).await?;
     }
 
@@ -61,7 +61,7 @@ pub async fn create(
 
     // Grant owner on the staging table for auth validation during commit
     if state.auth_enabled {
-        if let Ok(user) = get_user(&state, &claims.sub).await {
+        if let Ok(user) = get_user(&state, &claims).await {
             state
                 .authorizer
                 .grant(user.id, id, Privilege::Owner)

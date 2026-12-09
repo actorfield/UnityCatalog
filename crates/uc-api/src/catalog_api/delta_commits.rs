@@ -1,14 +1,17 @@
-use crate::state::AppState;
+use crate::{catalog_api::helpers::require_caller, state::AppState};
 use axum::{
     extract::{Query, State},
-    Json,
+    Extension, Json,
 };
+use std::sync::Arc;
+use uc_auth::UcClaims;
 use uc_db::{
     models::delta::DeltaCommitRow,
     repos::{delta, schema, table},
 };
 use uc_errors::UcError;
 use uc_openapi::catalog::{CommitInfo, GetCommitsResponse};
+use uc_types::Privilege;
 use uuid::Uuid;
 
 #[derive(serde::Deserialize)]
@@ -30,6 +33,7 @@ pub struct CommitRequest {
 
 pub async fn get_commits(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Query(params): Query<GetParams>,
 ) -> Result<Json<GetCommitsResponse>, UcError> {
     let parts: Vec<&str> = params.table_full_name.splitn(3, '.').collect();
@@ -40,6 +44,7 @@ pub async fn get_commits(
     };
     let schema = schema::get_by_full_name(&state.pool, catalog_name, schema_name).await?;
     let table = table::get_by_schema_and_name(&state.pool, schema.id, table_name).await?;
+    require_caller(&state, &claims, table.id, &[Privilege::Select]).await?;
     let commits = delta::list_for_table(
         &state.pool,
         table.id,
@@ -69,6 +74,7 @@ pub async fn get_commits(
 
 pub async fn commit(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Json(req): Json<CommitRequest>,
 ) -> Result<Json<GetCommitsResponse>, UcError> {
     let parts: Vec<&str> = req.table_full_name.splitn(3, '.').collect();
@@ -79,6 +85,9 @@ pub async fn commit(
     };
     let schema = schema::get_by_full_name(&state.pool, catalog_name, schema_name).await?;
     let table = table::get_by_schema_and_name(&state.pool, schema.id, table_name).await?;
+    // As upstream: SELECT and MODIFY (OWNER implies both).
+    require_caller(&state, &claims, table.id, &[Privilege::Select]).await?;
+    require_caller(&state, &claims, table.id, &[Privilege::Modify]).await?;
 
     let row = DeltaCommitRow {
         id: Uuid::now_v7(),
