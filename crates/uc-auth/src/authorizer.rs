@@ -550,6 +550,7 @@ mod tests {
             Privilege::Select,
             Privilege::Modify,
             Privilege::ReadVolume,
+            Privilege::WriteVolume,
             Privilege::WriteFiles,
             Privilege::UseSchema,
             Privilege::CreateTable,
