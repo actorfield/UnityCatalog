@@ -260,8 +260,16 @@ fn is_write_operation(op: &crate::context::CredentialOperation) -> bool {
 /// Exactly the location the caller was authorized for, nothing wider: a
 /// broader scope would reach other securables' data under the same prefix.
 /// The role's own policy still bounds everything; a session policy can only
-/// narrow it. `None` when no location is S3-shaped with a key to scope to.
+/// narrow it. `None` when no location is S3-shaped with a key to scope to, or
+/// any location contains a policy wildcard or variable (`*`, `?`, `$`).
 fn session_policy(locations: &[String], write: bool) -> Option<String> {
+    // `*` and `?` are wildcards in a policy's resources and `StringLike`, and
+    // `$` starts a variable. A location carrying one would widen the scope, so
+    // refuse it outright (locations are validated against these when set; this
+    // is the second line).
+    if locations.iter().any(|l| l.contains(['*', '?', '$'])) {
+        return None;
+    }
     let mut scopes: Vec<(&str, &str)> = locations
         .iter()
         .filter_map(|l| {
@@ -411,6 +419,18 @@ mod tests {
             credential_json: None,
             role_arn: None,
             external_id: None,
+        }
+    }
+
+    #[test]
+    fn a_wildcard_or_variable_in_a_location_scopes_nothing() {
+        for bad in [
+            "s3://bkt/org/*",
+            "s3://bkt/org/t?",
+            "s3://bkt/org/${aws:username}",
+        ] {
+            let l = vec!["s3://bkt/org/ok".to_string(), bad.to_string()];
+            assert_eq!(session_policy(&l, false), None, "{bad}");
         }
     }
 
