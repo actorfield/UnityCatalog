@@ -4,6 +4,7 @@ pub mod control_api;
 /// Kept for its tests until it is ported with authorization.
 pub mod delta_api;
 pub mod error_ext;
+pub mod limits;
 pub mod middleware;
 pub mod state;
 

@@ -4,7 +4,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 mod telemetry;
 
 use tracing::info;
-use uc_api::state::AppState;
+use uc_api::{limits::Limits, state::AppState};
 use uc_auth::{AllowingAuthorizer, JwkSet, OidcConfig, UcAuthorizer};
 use uc_credentials::CloudCredentialVendor;
 use uc_db::{
@@ -87,6 +87,63 @@ struct Args {
 
     #[arg(long, default_value = "info")]
     log_level: String,
+
+    #[command(flatten)]
+    limits: LimitArgs,
+}
+
+/// Caps on the metadata a caller can store on a table, volume or function.
+/// A request over one is rejected with 400 naming the setting to raise.
+#[derive(clap::Args, Debug)]
+#[command(next_help_heading = "Metadata limits")]
+struct LimitArgs {
+    /// Bytes in a comment, on a securable, column or function parameter.
+    #[arg(long, env = "UC_MAX_COMMENT_BYTES", default_value_t = Limits::default().max_comment_bytes)]
+    max_comment_bytes: usize,
+    /// Properties on one securable.
+    #[arg(long, env = "UC_MAX_PROPERTIES", default_value_t = Limits::default().max_properties)]
+    max_properties: usize,
+    /// Bytes in all of one securable's property keys and values together.
+    #[arg(long, env = "UC_MAX_PROPERTIES_BYTES", default_value_t = Limits::default().max_properties_bytes)]
+    max_properties_bytes: usize,
+    /// Columns in one table.
+    #[arg(long, env = "UC_MAX_COLUMNS", default_value_t = Limits::default().max_columns)]
+    max_columns: usize,
+    /// Bytes in a column or function parameter name.
+    #[arg(long, env = "UC_MAX_COLUMN_NAME_BYTES", default_value_t = Limits::default().max_column_name_bytes)]
+    max_column_name_bytes: usize,
+    /// Bytes in a column's or parameter's type_text or type_json.
+    #[arg(long, env = "UC_MAX_TYPE_BYTES", default_value_t = Limits::default().max_type_bytes)]
+    max_type_bytes: usize,
+    /// Partition columns in one table.
+    #[arg(long, env = "UC_MAX_PARTITION_COLUMNS", default_value_t = Limits::default().max_partition_columns)]
+    max_partition_columns: usize,
+    /// Bytes in a table's or volume's storage_location.
+    #[arg(long, env = "UC_MAX_STORAGE_LOCATION_BYTES", default_value_t = Limits::default().max_storage_location_bytes)]
+    max_storage_location_bytes: usize,
+    /// Bytes in a function's routine_definition.
+    #[arg(long, env = "UC_MAX_ROUTINE_DEFINITION_BYTES", default_value_t = Limits::default().max_routine_definition_bytes)]
+    max_routine_definition_bytes: usize,
+    /// A function's input parameters, and its return parameters, each.
+    #[arg(long, env = "UC_MAX_FUNCTION_PARAMETERS", default_value_t = Limits::default().max_function_parameters)]
+    max_function_parameters: usize,
+}
+
+impl From<LimitArgs> for Limits {
+    fn from(a: LimitArgs) -> Self {
+        Self {
+            max_comment_bytes: a.max_comment_bytes,
+            max_properties: a.max_properties,
+            max_properties_bytes: a.max_properties_bytes,
+            max_columns: a.max_columns,
+            max_column_name_bytes: a.max_column_name_bytes,
+            max_type_bytes: a.max_type_bytes,
+            max_partition_columns: a.max_partition_columns,
+            max_storage_location_bytes: a.max_storage_location_bytes,
+            max_routine_definition_bytes: a.max_routine_definition_bytes,
+            max_function_parameters: a.max_function_parameters,
+        }
+    }
 }
 
 fn build_credential_vendor(enable_aws: bool) -> CloudCredentialVendor {
@@ -274,7 +331,8 @@ async fn main() -> anyhow::Result<()> {
         args.oidc_issuer.is_some(),
         args.config_dir.clone(),
         oidc_config,
-    );
+    )
+    .with_limits(args.limits.into());
 
     // ── 9. Router assembly ────────────────────────────────────────────────────
     // /delta/v1 is not served: its handlers don't authorize the caller.
