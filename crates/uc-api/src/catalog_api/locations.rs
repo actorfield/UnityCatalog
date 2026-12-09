@@ -41,7 +41,8 @@ impl LocationUse {
 
 /// Reject paths whose meaning could change between here and the object store:
 /// `.` or `..` segments, empty segments, a query or fragment, percent-escapes
-/// (Hadoop decodes `%2F` into a `/`), backslashes and control characters.
+/// (Hadoop decodes `%2F` into a `/`), `*` and `$` (an S3 policy wildcard and
+/// variable), backslashes and control characters.
 pub fn validate_location(url: &str) -> Result<(), UcError> {
     let bad = |why: &str| {
         Err(UcError::invalid_argument(format!(
@@ -59,6 +60,11 @@ pub fn validate_location(url: &str) -> Result<(), UcError> {
     }
     if url.contains('%') {
         return bad("it contains a percent-escape");
+    }
+    // In an S3 policy `*` is a wildcard and `$` starts a variable: a location
+    // `<prefix>/*` would be vended as everything under `<prefix>`.
+    if url.contains(['*', '$']) {
+        return bad("it contains '*' or '$'");
     }
     // After "scheme://" comes the authority (bucket), which may be empty for
     // file:///; then the path. Without a scheme it's a plain path.
@@ -267,6 +273,10 @@ mod tests {
             "/tmp/../etc",
             "s3://bucket/org/t%2F..%2Fother",
             "s3://bucket/org/t%2fx",
+            "s3://bucket/org/*",
+            "s3://bucket/org/t*",
+            "s3://bucket/org/${aws:username}",
+            "s3://bucket/org/$x",
         ] {
             assert!(validate_location(bad).is_err(), "{bad:?}");
         }
