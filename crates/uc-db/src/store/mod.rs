@@ -530,6 +530,10 @@ fn natural_key_for(row: &Row) -> Option<String> {
         // uc_users.name UNIQUE. Not email: that column is nullable and carries
         // no constraint.
         Row::User(r) => Some(r.name.clone()),
+        // Group names are unique among groups; that a name is no user's email
+        // or external_id is checked when either is written (repos::group,
+        // repos::user).
+        Row::Group(r) => Some(r.name.clone()),
         Row::Credential(r) => Some(r.name.clone()),
         Row::ExternalLocation(r) => Some(r.name.clone()),
         // UNIQUE INDEX idx_casbin_rule ON casbin_rule(ptype, v0..v5)
