@@ -415,3 +415,113 @@ async fn delta_update_rejects_whole_request_before_writing() {
     .await;
     assert_eq!(s, StatusCode::OK);
 }
+
+// ── Delta API schemas ────────────────────────────────────────────────────────
+
+/// Room for a Delta field's serialized type (`{"name":"a","type":"integer",
+/// "nullable":true}` is 45 bytes) but not for two of them in one schema.
+async fn delta_app() -> (axum::Router, uc_db::AnyPool) {
+    let (app, pool) = build_test_app_with_limits(Limits {
+        max_type_bytes: 64,
+        max_schema_bytes: 100,
+        ..small()
+    })
+    .await;
+    post(&app, &format!("{UC}/catalogs"), json!({"name":"c"})).await;
+    post(
+        &app,
+        &format!("{UC}/schemas"),
+        json!({"name":"s","catalog_name":"c"}),
+    )
+    .await;
+    (app, pool)
+}
+
+fn delta_schema(names: &[&str]) -> Value {
+    json!({"type": "struct", "fields": names.iter()
+        .map(|n| json!({"name": n, "type": "integer", "nullable": true}))
+        .collect::<Vec<_>>()})
+}
+
+#[tokio::test]
+async fn delta_create_checks_the_schema() {
+    let (app, _) = delta_app().await;
+    let create = |name: &str, columns: Value| {
+        let app = app.clone();
+        let body = json!({"name": name, "columns": columns});
+        async move { post(&app, &delta_tables(), body).await }
+    };
+    let (s, b) = create("ok", delta_schema(&["abcd"])).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = create("t1", delta_schema(&["abcde"])).await;
+    assert_rejected(s, &b, "max-column-name-bytes");
+    let (s, b) = create("t2", delta_schema(&["a", "b"])).await;
+    assert_rejected(s, &b, "max-schema-bytes");
+    let (s, b) = create("t3", delta_schema(&["a", "b", "c"])).await;
+    assert_rejected(s, &b, "max-columns");
+    let mut wide = delta_schema(&["a"]);
+    wide["fields"][0]["metadata"] = json!({"comment": "x".repeat(40)});
+    let (s, b) = create("t4", wide).await;
+    assert_rejected(s, &b, "max-type-bytes");
+}
+
+#[tokio::test]
+async fn delta_set_columns_is_bounded_and_writes_nothing_when_over() {
+    let (app, pool) = delta_app().await;
+    let (s, b) = post(
+        &app,
+        &delta_tables(),
+        json!({"name": "t", "columns": delta_schema(&["a"])}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let uri = format!("{}/t", delta_tables());
+    let set = |columns: Value| json!({"updates": [{"action": "set-columns", "columns": columns}]});
+
+    for (columns, setting) in [
+        (delta_schema(&["a", "b", "c"]), "max-columns"),
+        (delta_schema(&["abcde"]), "max-column-name-bytes"),
+        (delta_schema(&["a", "b"]), "max-schema-bytes"),
+    ] {
+        let (s, b) = post(&app, &uri, set(columns)).await;
+        assert_rejected(s, &b, setting);
+    }
+    // set-columns stores the schema as the `__delta_schema__` property
+    // (the Delta API doesn't serve it back).
+    let (_, t) = get(&app, &format!("{UC}/tables/c.s.t")).await;
+    let id: uuid::Uuid = t["table_id"].as_str().unwrap().parse().unwrap();
+    let stored = || async {
+        uc_db::repos::property::get_for_entity(&pool, id, "table")
+            .await
+            .unwrap()
+            .get("__delta_schema__")
+            .cloned()
+    };
+    assert_eq!(
+        stored().await,
+        None,
+        "a rejected set-columns writes nothing"
+    );
+
+    let (s, b) = post(&app, &uri, set(delta_schema(&["abcd"]))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(stored().await.unwrap().contains("abcd"));
+}
+
+// ── Commits API ──────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn commit_file_name_is_bounded() {
+    let app = app().await;
+    let (s, b) = create_table(&app, "t", json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let uri = format!("{UC}/delta/preview/commits");
+    let commit = |version: i64, file_name: &str| {
+        json!({"table_full_name": "c.s.t", "version": version, "timestamp": 1,
+               "file_name": file_name})
+    };
+    let (s, b) = post(&app, &uri, commit(1, "123456789012")).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = post(&app, &uri, commit(2, "1234567890123")).await;
+    assert_rejected(s, &b, "max-storage-location-bytes");
+}
