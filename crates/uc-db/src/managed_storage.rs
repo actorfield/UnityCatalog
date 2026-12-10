@@ -28,27 +28,28 @@ pub async fn resolve_storage_root(
     resolve_from_rows(&catalog, &schema)
 }
 
+/// The schema's storage root, else the catalog's, or `None` when neither has
+/// one.
+pub fn storage_root_of(catalog: &CatalogRow, schema: &SchemaRow) -> Option<String> {
+    [&schema.storage_root, &catalog.storage_root]
+        .into_iter()
+        .flatten()
+        .find(|root| !root.is_empty())
+        .map(|root| root.trim_end_matches('/').to_string())
+}
+
 pub fn resolve_from_rows(catalog: &CatalogRow, schema: &SchemaRow) -> Result<String, UcError> {
-    // Schema storage_root takes priority over catalog
-    if let Some(ref root) = schema.storage_root {
-        if !root.is_empty() {
-            return Ok(root.trim_end_matches('/').to_string());
-        }
-    }
-    if let Some(ref root) = catalog.storage_root {
-        if !root.is_empty() {
-            return Ok(root.trim_end_matches('/').to_string());
-        }
-    }
-    Err(UcError::new(
-        ErrorCode::InvalidArgument,
-        format!(
-            "No managed storage configured for {}.{}. \
+    storage_root_of(catalog, schema).ok_or_else(|| {
+        UcError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "No managed storage configured for {}.{}. \
              Set storage_root on the catalog or schema, \
              or provide an explicit storage_location.",
-            catalog.name, schema.name
-        ),
-    ))
+                catalog.name, schema.name
+            ),
+        )
+    })
 }
 
 /// Derive the storage location for a managed table.

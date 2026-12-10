@@ -9,7 +9,7 @@ use uc_auth::UcClaims;
 use uc_db::{
     managed_storage,
     models::function::{FunctionParamRow, FunctionRow},
-    repos::{function, property, schema},
+    repos::{catalog, function, property, schema},
 };
 use uc_errors::UcError;
 use uc_openapi::catalog::{
@@ -58,11 +58,10 @@ pub async fn create(
     }
     let id = Uuid::now_v7();
     let now = now_ms();
-    let storage_location =
-        managed_storage::resolve_storage_root(&state.pool, &fi.catalog_name, &fi.schema_name)
-            .await
-            .ok()
-            .map(|root| managed_storage::managed_function_location(&root, schema.id, id));
+    // No storage root means no storage; any other error is passed through.
+    let catalog = catalog::get_by_name(&state.pool, &fi.catalog_name).await?;
+    let storage_location = managed_storage::storage_root_of(&catalog, &schema)
+        .map(|root| managed_storage::managed_function_location(&root, schema.id, id));
     let row = FunctionRow {
         id,
         schema_id: schema.id,
