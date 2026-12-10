@@ -119,7 +119,9 @@ go through staging tables and the Delta commits API above.
 ### Control API — `/api/1.0/unity-control/*`
 
 OAuth2 token exchange (RFC 8693), JWKS endpoint, SCIM2 user and group
-management.
+management. `GET /scim2/Users` takes `filter=externalId eq "<value>"` or
+`filter=userName eq "<value>"` to find one user (an empty list when none
+matches); any other filter is refused with 400.
 
 ### Not implemented
 
@@ -153,6 +155,9 @@ delete).
   - Requests name a group by its name: `PATCH /permissions`,
     `GET /permissions?principal=`.
   - Responses list a group's grants under its name.
+  - `GET /permissions?principal=X` lists X's own grants, then those of each
+    group X belongs to, under the group's name: everything X holds on the
+    object, each under the principal to revoke it from.
   - A user can still sign in with a group's name. While both have it, a
     request naming it is refused with 400, and listings show the group as
     `<name> (group)`. Rename the group to grant to or revoke from either.
