@@ -60,6 +60,28 @@ async fn unset_accepts_any_runtime() {
     }
 }
 
+/// clap parses an empty `UC_FUNCTION_RUNTIMES=` as `[""]`: that is unset,
+/// not "only SQL".
+#[tokio::test]
+async fn an_empty_setting_is_unset() {
+    let app = app(&[""]).await;
+    let (s, b) = create(&app, "a", Some("python")).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+/// clap keeps `"python, java"` as `["python", " java"]`: values are trimmed,
+/// and blanks between commas dropped.
+#[tokio::test]
+async fn values_are_trimmed_and_blanks_dropped() {
+    let app = app(&["python", " java", " ", ""]).await;
+    for (name, language) in [("a", "python"), ("b", "java")] {
+        let (s, b) = create(&app, name, Some(language)).await;
+        assert_eq!(s, StatusCode::OK, "{language}: {b}");
+    }
+    let (s, b) = create(&app, "c", Some("ruby")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+}
+
 #[tokio::test]
 async fn set_accepts_sql_and_the_listed_runtimes_only() {
     let app = app(&["python", "wasm"]).await;

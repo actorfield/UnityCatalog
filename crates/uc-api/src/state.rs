@@ -54,8 +54,16 @@ impl AppState {
         self
     }
 
+    /// Each value trimmed, and empty ones dropped: clap keeps `"python, java"`
+    /// as `["python", " java"]`, and an empty `UC_FUNCTION_RUNTIMES=` as
+    /// `[""]`, which would otherwise read as "only SQL".
     pub fn with_function_runtimes(mut self, runtimes: Vec<String>) -> Self {
-        self.function_runtimes = Arc::from(runtimes);
+        self.function_runtimes = runtimes
+            .iter()
+            .map(|r| r.trim())
+            .filter(|r| !r.is_empty())
+            .map(String::from)
+            .collect();
         self
     }
 
