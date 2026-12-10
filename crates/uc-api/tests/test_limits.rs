@@ -544,3 +544,84 @@ async fn commit_file_name_is_bounded() {
     let (s, b) = post(&app, &uri, commit(2, "1234567890123")).await;
     assert_rejected(s, &b, "max-storage-location-bytes");
 }
+
+/// A commit's metadata is held to the same limits as table create. Over any
+/// of them, the commit is refused with 400 and neither it nor its metadata is
+/// stored: for the table's first commit and for a later one.
+#[tokio::test]
+async fn commit_metadata_is_bounded() {
+    let app = app().await;
+    post(
+        &app,
+        &format!("{UC}/catalogs"),
+        json!({"name": "m", "storage_root": "file:///tmp/uc-limits-md/"}),
+    )
+    .await;
+    post(
+        &app,
+        &format!("{UC}/schemas"),
+        json!({"name": "s", "catalog_name": "m"}),
+    )
+    .await;
+    let (_, t) = post(
+        &app,
+        &format!("{UC}/tables"),
+        json!({"name": "t", "catalog_name": "m", "schema_name": "s", "table_type": "MANAGED",
+               "data_source_format": "DELTA", "columns": [], "comment": "before"}),
+    )
+    .await;
+    let uri = format!("{UC}/delta/preview/commits");
+    let commit = |version: i64, metadata: Value| {
+        json!({"table_id": t["table_id"], "table_uri": t["storage_location"],
+               "commit_info": {"version": version, "timestamp": 1, "file_name": "f.json",
+                               "file_size": 1, "file_modification_timestamp": 1},
+               "metadata": metadata})
+    };
+    let over = [
+        (json!({"description": "123456789"}), "max-comment-bytes"),
+        (
+            json!({"properties": {"properties": {"a": "1", "b": "2", "c": "3"}}}),
+            "max-properties",
+        ),
+        (
+            json!({"schema": {"columns": [col("a", "int", None), col("b", "int", None),
+                                          col("c", "int", None)]}}),
+            "max-columns",
+        ),
+    ];
+    let latest = || async {
+        let (_, b) = get_with_body(
+            &app,
+            &uri,
+            json!({"table_id": t["table_id"], "start_version": 0}),
+        )
+        .await;
+        b["latest_table_version"].as_i64().unwrap()
+    };
+    let stored = || async {
+        let (_, b) = get(&app, &format!("{UC}/tables/m.s.t")).await;
+        b
+    };
+    // The first commit, then (after one at the limit is stored) a later one.
+    let mut comment = "before";
+    for version in [1, 2] {
+        for (metadata, setting) in &over {
+            let (s, b) = post(&app, &uri, commit(version, metadata.clone())).await;
+            assert_rejected(s, &b, setting);
+            assert_eq!(latest().await, version - 1, "{setting}: no commit stored");
+            let t = stored().await;
+            assert_eq!(t["comment"], comment, "{setting}");
+            assert!(t["properties"].get("a").is_none(), "{setting}");
+            assert!(
+                t["columns"].as_array().is_none_or(Vec::is_empty),
+                "{setting}"
+            );
+        }
+        if version == 1 {
+            let (s, b) = post(&app, &uri, commit(1, json!({"description": "12345678"}))).await;
+            assert_eq!(s, StatusCode::OK, "at the limit: {b}");
+            comment = "12345678";
+            assert_eq!(stored().await["comment"], comment);
+        }
+    }
+}

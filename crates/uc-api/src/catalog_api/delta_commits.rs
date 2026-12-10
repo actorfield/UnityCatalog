@@ -207,6 +207,16 @@ fn validate(req: &DeltaCommit) -> Result<(), UcError> {
     Ok(())
 }
 
+/// The metadata limits every other route that writes a table's comment,
+/// properties or columns applies. Properties are checked as sent: the
+/// server's own `__` ones, kept on replace, aren't the caller's.
+fn check_metadata(state: &AppState, m: &DeltaMetadata) -> Result<(), UcError> {
+    let limits = &state.limits;
+    limits.comment("table", m.description.as_deref())?;
+    limits.properties(m.properties.as_ref().map(|p| &p.properties))?;
+    limits.columns(m.schema.as_ref().map(|s| s.columns.as_slice()))
+}
+
 /// Apply a commit's metadata to the table.
 async fn apply_metadata(state: &AppState, t: &TableRow, m: &DeltaMetadata) -> Result<(), UcError> {
     let now = now_ms();
@@ -277,6 +287,11 @@ pub async fn commit(
     }
     if let Some(ci) = &req.commit_info {
         state.limits.commit_file_name(Some(&ci.file_name))?;
+    }
+    // Before anything is written: a commit whose metadata is refused is not
+    // recorded either.
+    if let Some(m) = &req.metadata {
+        check_metadata(&state, m)?;
     }
     let backfill = req.latest_backfilled_version;
 
