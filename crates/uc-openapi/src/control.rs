@@ -94,6 +94,36 @@ pub struct UserResourceList {
     pub schemas: Vec<String>,
 }
 
+/// A SCIM group: a flat set of users, grantable like a user.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GroupResource {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "displayName")]
+    pub display_name: String,
+    /// Users only: groups are flat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<GroupMember>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupMember {
+    /// The member's user id.
+    pub value: String,
+    /// The member's name (email, else external_id), in responses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GroupResourceList {
+    #[serde(rename = "Resources")]
+    pub resources: Vec<GroupResource>,
+    #[serde(rename = "totalResults")]
+    pub total_results: i32,
+    pub schemas: Vec<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ScimPatchOp {
     pub schemas: Vec<String>,

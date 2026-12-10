@@ -230,6 +230,12 @@ const ROUTES: &[Route] = &[
     r("PUT", "/api/1.0/unity-control/scim2/Users/:id", Denied),
     r("DELETE", "/api/1.0/unity-control/scim2/Users/:id", Denied),
     r("PATCH", "/api/1.0/unity-control/scim2/Users/:id", Denied),
+    r("POST", "/api/1.0/unity-control/scim2/Groups", Denied),
+    r("GET", "/api/1.0/unity-control/scim2/Groups", Filtered),
+    r("GET", "/api/1.0/unity-control/scim2/Groups/:id", Denied),
+    r("PUT", "/api/1.0/unity-control/scim2/Groups/:id", Denied),
+    r("DELETE", "/api/1.0/unity-control/scim2/Groups/:id", Denied),
+    r("PATCH", "/api/1.0/unity-control/scim2/Groups/:id", Denied),
     r(
         "GET",
         "/api/1.0/unity-control/scim2/Me",
@@ -450,8 +456,16 @@ async fn setup(rbac: &RbacApp) -> Value {
                "emails": [{"value": "someone@x.test", "primary": true}]}),
     )
     .await;
+    let group = admin(
+        rbac,
+        "POST",
+        format!("{CTRL}/scim2/Groups"),
+        json!({"displayName": SECRET, "members": [{"value": user["id"]}]}),
+    )
+    .await;
     json!({"table_id": table["table_id"], "volume_id": volume["volume_id"],
-           "function_id": function["function_id"], "user_id": user["id"]})
+           "function_id": function["function_id"], "user_id": user["id"],
+           "group_id": group["id"]})
 }
 
 /// A path for `template` naming the admin's objects, and a body valid enough
@@ -481,7 +495,14 @@ fn request(template: &str, method: &str, ids: &Value) -> (String, Option<Value>)
             },
         )
         .replace(":version", "1")
-        .replace(":id", ids["user_id"].as_str().unwrap());
+        .replace(
+            ":id",
+            if template.contains("/Groups/") {
+                ids["group_id"].as_str().unwrap()
+            } else {
+                ids["user_id"].as_str().unwrap()
+            },
+        );
     let body = match (
         method,
         template.trim_start_matches(UC).trim_start_matches(CTRL),
@@ -527,6 +548,8 @@ fn request(template: &str, method: &str, ids: &Value) -> (String, Option<Value>)
             "table_uri": "s3://bkt/c/t", "commit_info": {"version": 1, "timestamp": 1,
             "file_name": "1.json", "file_size": 1, "file_modification_timestamp": 1}}),
         ("POST", "/scim2/Users") => json!({"userName": "new@x.test", "externalId": "new-sub"}),
+        ("POST", "/scim2/Groups") => json!({"displayName": "new-group"}),
+        ("PUT", p) if p.starts_with("/scim2/Groups/") => json!({"displayName": SECRET}),
         ("PUT", _) => json!({"userName": "someone@x.test", "active": false}),
         ("PATCH", p) if p.starts_with("/scim2/") => json!({
             "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
