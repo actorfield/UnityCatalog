@@ -134,18 +134,28 @@ pub async fn update(
         .aws_iam_role
         .as_ref()
         .map(|r| serde_json::to_string(r).unwrap_or_default());
-    let owner = owner_to_store(&state, req.owner.as_deref()).await?;
+    let transfer = check_owner_transfer(
+        &state,
+        &claims,
+        existing.id,
+        req.owner.as_deref(),
+        TransferTo::Anyone,
+    )
+    .await?;
     credential::update(
         &state.pool,
         existing.id,
         req.new_name.as_deref(),
         req.comment.as_deref(),
-        owner.as_deref(),
+        transfer.as_ref().map(|t| t.stored_owner.as_str()),
         new_credential_json.as_deref(),
         now,
         auth_principal(&state, &claims).as_deref(),
     )
     .await?;
+    if let Some(t) = &transfer {
+        t.apply(&state, existing.id).await?;
+    }
     let updated = credential::get_by_name(&state.pool, effective_name).await?;
     Ok(Json(named(&state, to_cred_info(updated)).await?))
 }

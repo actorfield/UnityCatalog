@@ -182,17 +182,27 @@ pub async fn update_model(
     if let Some(ref new_name) = req.new_name {
         validate_sql_name(new_name)?;
     }
-    let owner = owner_to_store(&state, req.owner.as_deref()).await?;
+    let transfer = check_owner_transfer(
+        &state,
+        &claims,
+        existing.id,
+        req.owner.as_deref(),
+        TransferTo::Anyone,
+    )
+    .await?;
     model::update_model(
         &state.pool,
         existing.id,
         req.new_name.as_deref(),
         req.comment.as_deref(),
-        owner.as_deref(),
+        transfer.as_ref().map(|t| t.stored_owner.as_str()),
         now,
         auth_principal(&state, &claims).as_deref(),
     )
     .await?;
+    if let Some(t) = &transfer {
+        t.apply(&state, existing.id).await?;
+    }
     if let Some(ref props) = req.properties {
         property::replace(&state.pool, existing.id, "registered_model", props).await?;
     }

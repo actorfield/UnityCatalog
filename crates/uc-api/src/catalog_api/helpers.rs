@@ -165,6 +165,8 @@ pub enum Grantee {
 /// refused with 404, so a typo fails instead of granting to nobody; any
 /// other unknown name is [`Grantee::ToCreate`]. Nothing is written, so a
 /// caller can check every principal in a request before writing any.
+/// Limit: an issuer whose subjects contain `@` can't be granted before its
+/// first login.
 pub async fn resolve_grantee(state: &AppState, name: &str) -> Result<Grantee, UcError> {
     match resolve_principal(state, name).await {
         Ok(u) => Ok(Grantee::Existing(u)),
@@ -333,21 +335,6 @@ pub fn auth_principal(state: &AppState, claims: &UcClaims) -> Option<String> {
         None => claims.sub.clone(),
     };
     Some(id)
-}
-
-/// The `owner` to store for a name a request gives: the user's id, resolved
-/// as [`resolve_principal`] does (404 for no such user). With auth off, the
-/// name as given.
-pub async fn owner_to_store(
-    state: &AppState,
-    name: Option<&str>,
-) -> Result<Option<String>, UcError> {
-    match name {
-        Some(n) if state.auth_enabled => {
-            Ok(Some(resolve_principal(state, n).await?.id.to_string()))
-        }
-        other => Ok(other.map(String::from)),
-    }
 }
 
 /// The fields of a response that name a principal.

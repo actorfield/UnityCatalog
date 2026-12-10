@@ -144,19 +144,29 @@ pub async fn update(
     } else {
         None
     };
-    let owner = owner_to_store(&state, req.owner.as_deref()).await?;
+    let transfer = check_owner_transfer(
+        &state,
+        &claims,
+        existing.id,
+        req.owner.as_deref(),
+        TransferTo::Anyone,
+    )
+    .await?;
     external_location::update(
         &state.pool,
         existing.id,
         req.new_name.as_deref(),
         req.url.as_deref(),
         req.comment.as_deref(),
-        owner.as_deref(),
+        transfer.as_ref().map(|t| t.stored_owner.as_str()),
         new_cred_id,
         now,
         auth_principal(&state, &claims).as_deref(),
     )
     .await?;
+    if let Some(t) = &transfer {
+        t.apply(&state, existing.id).await?;
+    }
     let updated = external_location::get_by_name(&state.pool, effective_name).await?;
     // Get credential name for response
     let cred = credential::get_by_id(&state.pool, updated.credential_id).await?;

@@ -14,8 +14,8 @@ use uuid::Uuid;
 use crate::catalog_api::locations::{authorize_location, claim, LocationUse};
 use crate::{
     catalog_api::helpers::{
-        auth_principal, get_user, name_principals, named, owner_to_store, remove_authorizations,
-        validate_sql_name,
+        auth_principal, check_owner_transfer, get_user, name_principals, named,
+        remove_authorizations, validate_sql_name, TransferTo,
     },
     state::AppState,
 };
@@ -176,18 +176,28 @@ pub async fn update(
 
     let now = chrono::Utc::now().timestamp_millis();
     let updater = auth_principal(&state, &claims);
-    let owner = owner_to_store(&state, req.owner.as_deref()).await?;
+    let transfer = check_owner_transfer(
+        &state,
+        &claims,
+        existing.id,
+        req.owner.as_deref(),
+        TransferTo::Anyone,
+    )
+    .await?;
 
     let row = catalog::update(
         &state.pool,
         &name,
         req.new_name.as_deref(),
         req.comment.as_deref(),
-        owner.as_deref(),
+        transfer.as_ref().map(|t| t.stored_owner.as_str()),
         updater.as_deref(),
         now,
     )
     .await?;
+    if let Some(t) = &transfer {
+        t.apply(&state, row.id).await?;
+    }
 
     if let Some(ref props) = req.properties {
         if !props.is_empty() {

@@ -148,17 +148,27 @@ pub async fn update(
         require(&state, user.id, existing.id, Privilege::Owner).await?;
     }
     let now = chrono::Utc::now().timestamp_millis();
-    let owner = owner_to_store(&state, req.owner.as_deref()).await?;
+    let transfer = check_owner_transfer(
+        &state,
+        &claims,
+        existing.id,
+        req.owner.as_deref(),
+        TransferTo::Anyone,
+    )
+    .await?;
     let row = schema::update(
         &state.pool,
         existing.id,
         req.new_name.as_deref(),
         req.comment.as_deref(),
-        owner.as_deref(),
+        transfer.as_ref().map(|t| t.stored_owner.as_str()),
         auth_principal(&state, &claims).as_deref(),
         now,
     )
     .await?;
+    if let Some(t) = &transfer {
+        t.apply(&state, existing.id).await?;
+    }
     if let Some(ref props) = req.properties {
         if !props.is_empty() {
             property::replace(&state.pool, row.id, "schema", props).await?;

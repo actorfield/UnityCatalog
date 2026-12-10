@@ -398,6 +398,90 @@ async fn owner_on_get_and_the_owner_grant_name_the_same_principal() {
     }
 }
 
+/// Changing the owner through PATCH moves the OWNER grant with it, for every
+/// securable whose owner can be changed, so the two never disagree.
+#[tokio::test]
+async fn a_new_owner_set_by_patch_also_holds_the_owner_grant() {
+    let app = setup().await;
+    for (path, body) in [
+        ("schemas", json!({"name": "s", "catalog_name": "c"})),
+        (
+            "models",
+            json!({"name": "m", "catalog_name": "c", "schema_name": "s"}),
+        ),
+        (
+            "credentials",
+            json!({"name": "cr", "purpose": "AWS_IAM_ROLE",
+                   "aws_iam_role": {"role_arn": "arn:aws:iam::1:role/r"}}),
+        ),
+        (
+            "external-locations",
+            json!({"name": "el", "url": "s3://bkt/el", "credential_name": "cr"}),
+        ),
+    ] {
+        ok(&app, ADMIN, "POST", &format!("{UC}/{path}"), Some(body)).await;
+    }
+    let ann = user::get_by_email(&app.pool, "ann@x.test")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    for (path, name) in [
+        ("catalogs", "c"),
+        ("schemas", "c.s"),
+        ("models", "c.s.m"),
+        ("credentials", "cr"),
+        ("external-locations", "el"),
+    ] {
+        let b = ok(
+            &app,
+            ADMIN,
+            "PATCH",
+            &format!("{UC}/{path}/{name}"),
+            Some(json!({"owner": "ann@x.test"})),
+        )
+        .await;
+        assert_eq!(b["owner"], "ann@x.test", "{path}: {b}");
+        let id = id_of(&app, path, name).await;
+        assert_eq!(
+            direct_owners(&app, id).await,
+            [ann],
+            "{path}: the OWNER grant moved with the owner"
+        );
+    }
+}
+
+async fn id_of(app: &RbacApp, path: &str, name: &str) -> uuid::Uuid {
+    use uc_db::repos::{catalog, credential, external_location, model, schema};
+    let pool = &app.pool;
+    match path {
+        "catalogs" => catalog::get_by_name(pool, name).await.unwrap().id,
+        "schemas" => schema::get_by_full_name(pool, "c", "s").await.unwrap().id,
+        "models" => {
+            let s = schema::get_by_full_name(pool, "c", "s").await.unwrap();
+            model::get_model_by_schema_and_name(pool, s.id, "m")
+                .await
+                .unwrap()
+                .id
+        }
+        "credentials" => credential::get_by_name(pool, name).await.unwrap().id,
+        _ => external_location::get_by_name(pool, name).await.unwrap().id,
+    }
+}
+
+/// The users holding OWNER on `id` directly, not through a parent.
+async fn direct_owners(app: &RbacApp, id: uuid::Uuid) -> Vec<uuid::Uuid> {
+    use uc_auth::Authorizer;
+    app.authorizer
+        .list_grants_on_resource(id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(_, privs)| privs.contains(&uc_types::Privilege::Owner))
+        .map(|(user, _)| user)
+        .collect()
+}
+
 /// A name written before ids were stored is shown as it was written.
 #[tokio::test]
 async fn a_value_from_before_ids_is_shown_as_stored() {
