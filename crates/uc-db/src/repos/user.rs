@@ -72,6 +72,74 @@ pub async fn create(
         .await
 }
 
+/// Provision a user by SCIM, keyed by `external_id` (the OIDC `sub`), so the
+/// user's logins and their SCIM entry are one row. If the user already
+/// logged in, the row their login created (no email) is adopted: it takes
+/// `name`, `email` and `state` and keeps its id, and with it every grant
+/// already made to it. A row for that `external_id` that already has an
+/// email is another user's: 409. One commit, so a concurrent first login
+/// either lands before (and is adopted) or after (and finds this row).
+pub async fn provision(
+    store: &Store,
+    name: &str,
+    email: Option<&str>,
+    external_id: &str,
+    state: &str,
+    now: i64,
+) -> Result<UserRow, UcError> {
+    store
+        .commit("PROVISION USER", |snap| {
+            let existing = first_where(snap, |u| u.external_id.as_deref() == Some(external_id))?;
+            let row = match existing {
+                Some(u) if u.email.is_some() => {
+                    return Err(UcError::new(
+                        ErrorCode::ResourceAlreadyExists,
+                        format!(
+                            "externalId '{external_id}' already belongs to user {}",
+                            u.id
+                        ),
+                    ))
+                }
+                Some(u) => UserRow {
+                    name: name.to_string(),
+                    email: email.map(str::to_owned),
+                    state: Some(state.to_string()),
+                    updated_at: Some(now),
+                    ..u
+                },
+                None => UserRow {
+                    id: Uuid::now_v7(),
+                    name: name.to_string(),
+                    email: email.map(str::to_owned),
+                    external_id: Some(external_id.to_string()),
+                    state: Some(state.to_string()),
+                    created_at: Some(now),
+                    updated_at: None,
+                    picture_url: None,
+                },
+            };
+            if let Some(other) = snap.get_by_natural_key(EntityKind::User, name) {
+                if row_of(other)?.id != row.id {
+                    return Err(UcError::new(
+                        ErrorCode::ResourceAlreadyExists,
+                        format!("User '{name}' already exists"),
+                    ));
+                }
+            }
+            let body = serde_json::to_value(&row)
+                .map_err(|e| UcError::new(ErrorCode::Internal, e.to_string()))?;
+            Ok((
+                vec![Action::Upsert {
+                    kind: EntityKind::User,
+                    id: row.id,
+                    body,
+                }],
+                row,
+            ))
+        })
+        .await
+}
+
 pub async fn get_by_id(store: &Store, id: Uuid) -> Result<UserRow, UcError> {
     let snap = store.snapshot().await;
     snap.get(EntityKind::User, id)

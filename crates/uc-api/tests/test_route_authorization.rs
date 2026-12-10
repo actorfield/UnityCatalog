@@ -423,7 +423,8 @@ async fn setup(rbac: &RbacApp) -> Value {
         rbac,
         "POST",
         format!("{CTRL}/scim2/Users"),
-        json!({"userName": "someone@x.test", "emails": [{"value": "someone@x.test", "primary": true}]}),
+        json!({"userName": "someone@x.test", "externalId": "someone-sub",
+               "emails": [{"value": "someone@x.test", "primary": true}]}),
     )
     .await;
     json!({"table_id": table["table_id"], "volume_id": volume["volume_id"],
@@ -500,7 +501,7 @@ fn request(template: &str, method: &str, ids: &Value) -> (String, Option<Value>)
         ("POST", "/delta/preview/commits") => json!({"table_id": ids["table_id"],
             "table_uri": "s3://bkt/c/t", "commit_info": {"version": 1, "timestamp": 1,
             "file_name": "1.json", "file_size": 1, "file_modification_timestamp": 1}}),
-        ("POST", "/scim2/Users") => json!({"userName": "new@x.test"}),
+        ("POST", "/scim2/Users") => json!({"userName": "new@x.test", "externalId": "new-sub"}),
         ("PUT", _) => json!({"userName": "someone@x.test", "active": false}),
         ("PATCH", p) if p.starts_with("/scim2/") => json!({
             "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
@@ -795,5 +796,5 @@ async fn a_sub_equal_to_another_users_email_does_not_act_as_them() {
         .await;
     assert_eq!(s, StatusCode::OK, "{me}");
     assert_ne!(me["id"], json!(boss.to_string()), "{me}");
-    assert_eq!(me["external_id"], json!("boss@x.io"), "{me}");
+    assert_eq!(me["externalId"], json!("boss@x.io"), "{me}");
 }

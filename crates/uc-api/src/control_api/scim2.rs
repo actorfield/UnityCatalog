@@ -26,7 +26,18 @@ pub async fn create_user(
 ) -> Result<Json<UserResource>, UcError> {
     // As upstream, managing users is for the metastore admin alone.
     require_metastore_admin(&state, &claims).await?;
-    let id = Uuid::now_v7();
+    // The OIDC `sub` the user logs in with: without it, their first login
+    // would create a second row that grants made to this one never reach.
+    let external_id = req
+        .external_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .ok_or_else(|| {
+            UcError::invalid_argument(
+                "externalId is required: the OIDC subject the user logs in with",
+            )
+        })?;
     let now = chrono::Utc::now().timestamp_millis();
     let email_from_list = req
         .emails
@@ -34,12 +45,11 @@ pub async fn create_user(
         .and_then(|e| e.first())
         .map(|e| e.value.clone());
     let email = email_from_list.as_deref().or(Some(req.user_name.as_str()));
-    let row = user::create(
+    let row = user::provision(
         &state.pool,
-        id,
         &req.user_name,
         email,
-        req.external_id.as_deref(),
+        external_id,
         if req.active.unwrap_or(true) {
             "ENABLED"
         } else {
