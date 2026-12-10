@@ -4,6 +4,7 @@ pub mod credential;
 pub mod delta;
 pub mod external_location;
 pub mod function;
+pub mod group;
 pub mod metastore;
 pub mod model;
 pub mod property;

@@ -198,6 +198,8 @@ pub async fn delete_user(
         return Err(UcError::invalid_argument("cannot delete a metastore admin"));
     }
     user::delete(&state.pool, uid).await?;
+    // Their group memberships go with them.
+    state.authorizer.remove_memberships_of(uid).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

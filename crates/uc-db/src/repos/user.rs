@@ -89,6 +89,18 @@ pub async fn provision(
 ) -> Result<UserRow, UcError> {
     store
         .commit("PROVISION USER", |snap| {
+            // One name, one principal: none of the user's names may be a group's.
+            let names = [Some(name), email, Some(external_id)];
+            if let Some(taken) = names
+                .into_iter()
+                .flatten()
+                .find(|n| super::group::is_group_name(snap, n))
+            {
+                return Err(UcError::new(
+                    ErrorCode::ResourceAlreadyExists,
+                    format!("'{taken}' is a group's name"),
+                ));
+            }
             let existing = first_where(snap, |u| u.external_id.as_deref() == Some(external_id))?;
             let row = match existing {
                 Some(u) if u.email.is_some() => {

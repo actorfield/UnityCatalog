@@ -118,7 +118,8 @@ go through staging tables and the Delta commits API above.
 
 ### Control API — `/api/1.0/unity-control/*`
 
-OAuth2 token exchange (RFC 8693), JWKS endpoint, SCIM2 user management.
+OAuth2 token exchange (RFC 8693), JWKS endpoint, SCIM2 user and group
+management.
 
 ### Not implemented
 
@@ -131,6 +132,37 @@ Iceberg REST catalog (`/api/2.1/unity-catalog/iceberg/*`).
 **Enabled (default):** JWT bearer token required. RS512 RSA-2048 keys auto-generated on startup. Token exchange via `POST /api/1.0/unity-control/auth/tokens`.
 
 RBAC uses [Casbin](https://casbin.org/) with a hierarchical model: Metastore → Catalog → Schema → Table/Volume/Function/Model.
+
+## Groups
+
+Flat groups of users, managed through SCIM at
+`/api/1.0/unity-control/scim2/Groups` (create, list, get, `PUT`, `PATCH`,
+delete).
+
+- **A grant to a group authorizes its members** while they are members. A
+  removed member loses access on the next check.
+- **Groups are flat:** members are users, never other groups.
+- **Who may do what:**
+  - A metastore admin creates groups and becomes the owner.
+  - The owner or an admin changes a group's name and members, or deletes it.
+    Ownership stays if the owner later stops being an admin; an admin can
+    still change or delete the group.
+  - Members can see their group; others get 403.
+- **Names:** a group's name is unique, and is never a user's email or
+  `external_id`.
+  - Requests name a group by its name: `PATCH /permissions`,
+    `GET /permissions?principal=`.
+  - Responses list a group's grants under its name.
+  - A user can still sign in with a group's name. While both have it, a
+    request naming it is refused with 400, and listings show the group as
+    `<name> (group)`. Rename the group to grant to or revoke from either.
+- **Owners are users:** an object's `owner` field can't be a group. A group
+  can still be granted `OWNER` through `PATCH /permissions`, so a team can
+  hold an object's owner rights; transferring the owner replaces direct
+  `OWNER` grants, the group's included.
+- **Deleting:**
+  - Deleting a group removes its grants and memberships.
+  - Deleting a user removes their memberships.
 
 ## Storage
 

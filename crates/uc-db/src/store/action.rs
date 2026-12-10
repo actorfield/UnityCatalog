@@ -45,6 +45,8 @@ pub enum EntityKind {
     ModelVersion,
     StagingTable,
     User,
+    /// A flat group of users (`repos::group`).
+    Group,
     Credential,
     ExternalLocation,
     Property,

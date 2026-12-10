@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod scim2;
+pub mod scim_groups;
 
 use crate::{error_ext::inject_control_format, state::AppState};
 use axum::{
@@ -21,6 +22,17 @@ pub fn router(state: AppState) -> Router {
                 .put(scim2::update_user)
                 .delete(scim2::delete_user)
                 .patch(scim2::patch_user),
+        )
+        .route(
+            "/api/1.0/unity-control/scim2/Groups",
+            post(scim_groups::create_group).get(scim_groups::list_groups),
+        )
+        .route(
+            "/api/1.0/unity-control/scim2/Groups/:id",
+            get(scim_groups::get_group)
+                .put(scim_groups::update_group)
+                .delete(scim_groups::delete_group)
+                .patch(scim_groups::patch_group),
         )
         .route(
             "/api/1.0/unity-control/scim2/Me",
