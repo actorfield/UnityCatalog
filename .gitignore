@@ -2,8 +2,8 @@ target/
 Cargo.lock
 ui/node_modules/
 ui/build/
-tests/python/__pycache__/
-tests/python/*.pyc
+__pycache__/
+*.pyc
 coverage/
 crates/*/coverage/
 *.profraw

@@ -13,7 +13,7 @@ use uc_db::{
 use uc_errors::UcError;
 use uc_openapi::catalog::{
     ColumnTypeName, CreateFunctionRequest, FunctionInfo, FunctionParameterInfo,
-    FunctionParameterInfos, ListFunctionsResponse,
+    FunctionParameterInfos, ListFunctionsResponse, UpdateFunction,
 };
 use uc_types::Privilege;
 use uuid::Uuid;
@@ -45,7 +45,8 @@ pub async fn create(
         schema_id: schema.id,
         name: fi.name.clone(),
         comment: fi.comment.clone(),
-        owner: None,
+        // The creator is granted OWNER below; record it so get/list show it.
+        owner: auth_sub(&state, &claims).map(String::from),
         created_at: Some(now),
         created_by: auth_sub(&state, &claims).map(String::from),
         updated_at: None,
@@ -168,16 +169,63 @@ pub async fn list(
 
 pub async fn get(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path(full_name): Path<String>,
 ) -> Result<Json<FunctionInfo>, UcError> {
     let (cat, sch, func) = split3(&full_name)?;
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let row = function::get_by_schema_and_name(&state.pool, schema.id, func).await?;
-    let (input, _ret) = function::get_params(&state.pool, row.id).await?;
-    let props = property::get_for_entity(&state.pool, row.id, "function")
-        .await
-        .ok();
-    Ok(Json(to_function_info(row, cat, sch, input, props)))
+    require_view(&state, &claims, row.id, Privilege::Execute).await?;
+    function_info(&state, row, cat, sch).await
+}
+
+/// Update a function's comment, owner or properties. Needs OWNER or MANAGE on
+/// the function (directly or from its schema or catalog). Changing the owner
+/// needs OWNER; giving it to someone other than yourself needs a metastore
+/// admin, as upstream.
+pub async fn update(
+    State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
+    Path(full_name): Path<String>,
+    Json(req): Json<UpdateFunction>,
+) -> Result<Json<FunctionInfo>, UcError> {
+    let (cat, sch, func) = split3(&full_name)?;
+    let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
+    let existing = function::get_by_schema_and_name(&state.pool, schema.id, func).await?;
+    if state.auth_enabled {
+        let user = get_user(&state, &claims).await?;
+        require_any(
+            &state,
+            user.id,
+            existing.id,
+            &[Privilege::Owner, Privilege::Manage],
+        )
+        .await?;
+    }
+    let transfer = check_owner_transfer(
+        &state,
+        &claims,
+        existing.id,
+        req.owner.as_deref(),
+        TransferTo::SelfUnlessAdmin,
+    )
+    .await?;
+    let row = function::update(
+        &state.pool,
+        existing.id,
+        req.comment.as_deref(),
+        transfer.as_ref().map(|t| t.name.as_str()),
+        now_ms(),
+        auth_sub(&state, &claims),
+    )
+    .await?;
+    if let Some(ref props) = req.properties {
+        property::replace(&state.pool, existing.id, "function", props).await?;
+    }
+    if let Some(t) = &transfer {
+        t.apply(&state, existing.id).await?;
+    }
+    function_info(&state, row, cat, sch).await
 }
 
 pub async fn delete(
@@ -190,11 +238,31 @@ pub async fn delete(
     let existing = function::get_by_schema_and_name(&state.pool, schema.id, func).await?;
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
-        require(&state, user.id, existing.id, Privilege::Owner).await?;
+        require_any(
+            &state,
+            user.id,
+            existing.id,
+            &[Privilege::Owner, Privilege::Manage],
+        )
+        .await?;
     }
     property::delete_for_entity(&state.pool, existing.id, "function").await?;
     function::delete(&state.pool, existing.id).await?;
+    remove_authorizations(&state, existing.id).await?;
     Ok(StatusCode::OK)
+}
+
+async fn function_info(
+    state: &AppState,
+    row: FunctionRow,
+    cat: &str,
+    sch: &str,
+) -> Result<Json<FunctionInfo>, UcError> {
+    let (input, _ret) = function::get_params(&state.pool, row.id).await?;
+    let props = property::get_for_entity(&state.pool, row.id, "function")
+        .await
+        .ok();
+    Ok(Json(to_function_info(row, cat, sch, input, props)))
 }
 
 fn parse_col_type_name(s: &str) -> Option<ColumnTypeName> {

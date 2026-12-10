@@ -69,7 +69,8 @@ pub async fn create(
         name: req.name.clone(),
         comment: req.comment.clone(),
         storage_location,
-        owner: None,
+        // The creator is granted OWNER below; record it so get/list show it.
+        owner: auth_sub(&state, &claims).map(String::from),
         created_at: now,
         created_by: auth_sub(&state, &claims).map(String::from),
         updated_at: None,
@@ -149,11 +150,13 @@ pub async fn list(
 
 pub async fn get(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path(full_name): Path<String>,
 ) -> Result<Json<VolumeInfo>, UcError> {
     let (cat, sch, vol) = split3(&full_name)?;
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let row = volume::get_by_schema_and_name(&state.pool, schema.id, vol).await?;
+    require_view(&state, &claims, row.id, Privilege::ReadVolume).await?;
     let props = property::get_for_entity(&state.pool, row.id, "volume")
         .await
         .ok();
@@ -171,18 +174,35 @@ pub async fn update(
     let existing = volume::get_by_schema_and_name(&state.pool, schema.id, vol).await?;
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
-        require(&state, user.id, existing.id, Privilege::Owner).await?;
+        require_any(
+            &state,
+            user.id,
+            existing.id,
+            &[Privilege::Owner, Privilege::Manage],
+        )
+        .await?;
     }
+    let transfer = check_owner_transfer(
+        &state,
+        &claims,
+        existing.id,
+        req.owner.as_deref(),
+        TransferTo::Anyone,
+    )
+    .await?;
     let row = volume::update(
         &state.pool,
         existing.id,
         req.new_name.as_deref(),
         req.comment.as_deref(),
-        req.owner.as_deref(),
+        transfer.as_ref().map(|t| t.name.as_str()),
         now_ms(),
         auth_sub(&state, &claims),
     )
     .await?;
+    if let Some(t) = &transfer {
+        t.apply(&state, existing.id).await?;
+    }
     if let Some(ref props) = req.properties {
         property::replace(&state.pool, existing.id, "volume", props).await?;
     }
@@ -202,14 +222,17 @@ pub async fn delete(
     let existing = volume::get_by_schema_and_name(&state.pool, schema.id, vol).await?;
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
-        require(&state, user.id, existing.id, Privilege::Owner).await?;
-    }
-    state
-        .authorizer
-        .remove_hierarchy_children(existing.id)
+        require_any(
+            &state,
+            user.id,
+            existing.id,
+            &[Privilege::Owner, Privilege::Manage],
+        )
         .await?;
+    }
     property::delete_for_entity(&state.pool, existing.id, "volume").await?;
     volume::delete(&state.pool, existing.id).await?;
+    remove_authorizations(&state, existing.id).await?;
     Ok(StatusCode::OK)
 }
 

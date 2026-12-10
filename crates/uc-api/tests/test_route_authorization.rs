@@ -57,7 +57,6 @@ const fn r(method: &'static str, template: &'static str, expect: Expect) -> Rout
 }
 
 const UNTIL_21: &str = "visible to every caller until the USE_* gates (actorfield/UnityCatalog#21)";
-const UNTIL_23: &str = "authorized by actorfield/UnityCatalog#23; flip to Denied when it merges";
 
 const ROUTES: &[Route] = &[
     r("POST", "/api/2.1/unity-catalog/catalogs", Denied),
@@ -84,28 +83,17 @@ const ROUTES: &[Route] = &[
     ),
     r("POST", "/api/2.1/unity-catalog/tables", Denied),
     r("GET", "/api/2.1/unity-catalog/tables", Filtered),
-    r(
-        "GET",
-        "/api/2.1/unity-catalog/tables/:full_name",
-        Open(UNTIL_23),
-    ),
+    r("GET", "/api/2.1/unity-catalog/tables/:full_name", Denied),
     r("DELETE", "/api/2.1/unity-catalog/tables/:full_name", Denied),
     r("POST", "/api/2.1/unity-catalog/volumes", Denied),
     r("GET", "/api/2.1/unity-catalog/volumes", Filtered),
-    r(
-        "GET",
-        "/api/2.1/unity-catalog/volumes/:name",
-        Open(UNTIL_23),
-    ),
+    r("GET", "/api/2.1/unity-catalog/volumes/:name", Denied),
     r("PATCH", "/api/2.1/unity-catalog/volumes/:name", Denied),
     r("DELETE", "/api/2.1/unity-catalog/volumes/:name", Denied),
     r("POST", "/api/2.1/unity-catalog/functions", Denied),
     r("GET", "/api/2.1/unity-catalog/functions", Filtered),
-    r(
-        "GET",
-        "/api/2.1/unity-catalog/functions/:name",
-        Open(UNTIL_23),
-    ),
+    r("GET", "/api/2.1/unity-catalog/functions/:name", Denied),
+    r("PATCH", "/api/2.1/unity-catalog/functions/:name", Denied),
     r("DELETE", "/api/2.1/unity-catalog/functions/:name", Denied),
     r("POST", "/api/2.1/unity-catalog/models", Denied),
     r("GET", "/api/2.1/unity-catalog/models", Filtered),

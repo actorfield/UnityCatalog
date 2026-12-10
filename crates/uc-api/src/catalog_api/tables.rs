@@ -124,7 +124,8 @@ pub async fn create(
         schema_id: schema.id,
         name: req.name.clone(),
         r#type: format!("{:?}", req.table_type).to_uppercase(),
-        owner: None,
+        // The creator is granted OWNER below; record it so get/list show it.
+        owner: caller.clone(),
         created_at: now,
         created_by: caller,
         updated_at: None,
@@ -253,11 +254,13 @@ pub async fn list(
 
 pub async fn get(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path(full_name): Path<String>,
 ) -> Result<Json<TableInfo>, UcError> {
     let (cat, sch, tbl) = split3(&full_name)?;
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let row = table::get_by_schema_and_name(&state.pool, schema.id, tbl).await?;
+    require_view(&state, &claims, row.id, Privilege::Select).await?;
     let columns = table::get_columns(&state.pool, row.id).await.ok();
     let props = property::get_for_entity(&state.pool, row.id, "table")
         .await
@@ -275,12 +278,18 @@ pub async fn delete(
     let row = table::get_by_schema_and_name(&state.pool, schema.id, tbl).await?;
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
-        require(&state, user.id, row.id, Privilege::Owner).await?;
+        require_any(
+            &state,
+            user.id,
+            row.id,
+            &[Privilege::Owner, Privilege::Manage],
+        )
+        .await?;
     }
     table::delete_columns(&state.pool, row.id).await?;
     property::delete_for_entity(&state.pool, row.id, "table").await?;
-    state.authorizer.remove_hierarchy_children(row.id).await?;
     table::delete(&state.pool, row.id).await?;
+    remove_authorizations(&state, row.id).await?;
     Ok(StatusCode::OK)
 }
 

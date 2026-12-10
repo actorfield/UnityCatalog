@@ -68,9 +68,48 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+  # The official Unity Catalog Spark connector against this server with
+  # authorization on: a user with access creates, writes and reads a Delta
+  # table; a user without gets 403 (tests/spark/spark_rbac.py).
+  spark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: tests/spark/requirements.txt
+
+      - name: Cache cargo and Ivy
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            ~/.ivy2.5.2
+          key: ${{ runner.os }}-cargo-spark-${{ hashFiles('**/Cargo.lock', 'tests/spark/run.sh') }}
+          restore-keys: ${{ runner.os }}-cargo-spark-
+
+      - name: Install Python deps
+        run: pip install -r tests/spark/requirements.txt
+
+      - name: Build uc-server
+        run: cargo build -p uc-server
+
+      - name: Spark client check
+        run: tests/spark/run.sh
+
   build:
     if: github.event_name == 'push'
-    needs: [fmt, clippy, test]
+    needs: [fmt, clippy, test, spark]
     strategy:
       fail-fast: false
       matrix:

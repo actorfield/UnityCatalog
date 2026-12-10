@@ -474,6 +474,18 @@ pub struct CreateFunctionRequest {
     pub function_info: FunctionInfo,
 }
 
+/// `PATCH /functions/{full_name}`. The definition and parameters are not
+/// updatable: changing them changes what callers granted EXECUTE will run.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UpdateFunction {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub properties: Option<HashMap<String, String>>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ListFunctionsResponse {
     pub functions: Vec<FunctionInfo>,
