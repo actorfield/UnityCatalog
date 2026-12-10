@@ -12,6 +12,7 @@ pub mod schemas;
 pub mod staging_tables;
 pub mod tables;
 pub mod temp_credentials;
+pub mod volume_files;
 pub mod volumes;
 
 use crate::{error_ext::inject_catalog_format, state::AppState};
@@ -64,6 +65,15 @@ pub fn router(state: AppState) -> Router {
             get(volumes::get)
                 .patch(volumes::update)
                 .delete(volumes::delete),
+        )
+        // File objects inside a volume
+        .route(
+            "/api/2.1/unity-catalog/volumes/:name/files",
+            post(volume_files::register).get(volume_files::list),
+        )
+        .route(
+            "/api/2.1/unity-catalog/volumes/:name/files/*path",
+            get(volume_files::get).delete(volume_files::delete),
         )
         // Functions
         .route(
@@ -129,7 +139,7 @@ pub fn router(state: AppState) -> Router {
         )
         // Permissions
         .route(
-            "/api/2.1/unity-catalog/permissions/:securable_type/:full_name",
+            "/api/2.1/unity-catalog/permissions/:securable_type/*full_name",
             get(permissions::get).patch(permissions::update),
         )
         // Metastore

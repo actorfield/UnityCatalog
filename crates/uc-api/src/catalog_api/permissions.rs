@@ -51,6 +51,15 @@ fn parse_privileges(names: &[String]) -> Result<Vec<Privilege>, UcError> {
         .collect()
 }
 
+/// The route captures the name with a wildcard, since a `FILE`'s name holds
+/// `/`; drop the leading `/` some routers include.
+fn wildcard(full_name: String) -> String {
+    match full_name.strip_prefix('/') {
+        Some(rest) => rest.to_string(),
+        None => full_name,
+    }
+}
+
 #[derive(serde::Deserialize)]
 pub struct GetParams {
     pub principal: Option<String>,
@@ -89,6 +98,7 @@ async fn resolve_resource_id(
                 .await?
                 .id)
         }
+        "FILE" => crate::catalog_api::volume_files::resolve_id(state, full_name).await,
         "FUNCTION" => {
             let (cat, sch, func) = split3(full_name)?;
             let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
@@ -120,6 +130,7 @@ pub async fn get(
     Path((securable_type, full_name)): Path<(String, String)>,
     Query(params): Query<GetParams>,
 ) -> Result<Json<PermissionsList>, UcError> {
+    let full_name = wildcard(full_name);
     let resource_id = resolve_resource_id(&state, &securable_type, &full_name).await?;
 
     let privilege_assignments: Vec<PrivilegeAssignment> =
@@ -162,6 +173,7 @@ pub async fn update(
     Path((securable_type, full_name)): Path<(String, String)>,
     Json(req): Json<UpdatePermissions>,
 ) -> Result<Json<PermissionsList>, UcError> {
+    let full_name = wildcard(full_name);
     let resource_id = resolve_resource_id(&state, &securable_type, &full_name).await?;
 
     if state.auth_enabled {

@@ -90,6 +90,22 @@ const ROUTES: &[Route] = &[
     r("GET", "/api/2.1/unity-catalog/volumes/:name", Denied),
     r("PATCH", "/api/2.1/unity-catalog/volumes/:name", Denied),
     r("DELETE", "/api/2.1/unity-catalog/volumes/:name", Denied),
+    r("POST", "/api/2.1/unity-catalog/volumes/:name/files", Denied),
+    r(
+        "GET",
+        "/api/2.1/unity-catalog/volumes/:name/files",
+        Filtered,
+    ),
+    r(
+        "GET",
+        "/api/2.1/unity-catalog/volumes/:name/files/*path",
+        Denied,
+    ),
+    r(
+        "DELETE",
+        "/api/2.1/unity-catalog/volumes/:name/files/*path",
+        Denied,
+    ),
     r("POST", "/api/2.1/unity-catalog/functions", Denied),
     r("GET", "/api/2.1/unity-catalog/functions", Filtered),
     r("GET", "/api/2.1/unity-catalog/functions/:name", Denied),
@@ -154,12 +170,12 @@ const ROUTES: &[Route] = &[
     ),
     r(
         "GET",
-        "/api/2.1/unity-catalog/permissions/:securable_type/:full_name",
+        "/api/2.1/unity-catalog/permissions/:securable_type/*full_name",
         Open("as upstream: any authenticated caller may read grants"),
     ),
     r(
         "PATCH",
-        "/api/2.1/unity-catalog/permissions/:securable_type/:full_name",
+        "/api/2.1/unity-catalog/permissions/:securable_type/*full_name",
         Denied,
     ),
     r(
@@ -419,6 +435,13 @@ async fn setup(rbac: &RbacApp) -> Value {
         Value::Null,
     )
     .await;
+    admin(
+        rbac,
+        "POST",
+        format!("{UC}/volumes/{SECRET}.{SECRET}.{SECRET}/files"),
+        json!({"path": format!("dir/{SECRET}")}),
+    )
+    .await;
     let user = admin(
         rbac,
         "POST",
@@ -436,7 +459,8 @@ async fn setup(rbac: &RbacApp) -> Value {
 fn request(template: &str, method: &str, ids: &Value) -> (String, Option<Value>) {
     let fq = format!("{SECRET}.{SECRET}.{SECRET}");
     let path = template
-        .replace(":securable_type/:full_name", &format!("table/{fq}"))
+        .replace(":securable_type/*full_name", &format!("table/{fq}"))
+        .replace("*path", &format!("dir/{SECRET}"))
         .replace(
             ":full_name",
             if template.contains("/schemas/") {
@@ -468,6 +492,7 @@ fn request(template: &str, method: &str, ids: &Value) -> (String, Option<Value>)
                                  "table_type": "EXTERNAL", "storage_location": "s3://bkt/c/new"}),
         (_, "/volumes") => json!({"name": "new", "catalog_name": SECRET, "schema_name": SECRET,
                                   "volume_type": "EXTERNAL", "storage_location": "s3://bkt/c/nv"}),
+        ("POST", p) if p.ends_with("/files") => json!({"path": "new.txt"}),
         (_, "/functions") => json!({"function_info": {"name": "new", "catalog_name": SECRET,
                                     "schema_name": SECRET, "routine_body": "EXTERNAL",
                                     "routine_definition": "x", "external_language": "python"}}),

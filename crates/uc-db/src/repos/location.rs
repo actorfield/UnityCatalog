@@ -60,6 +60,22 @@ pub fn is_within(path: &str, base: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// The part of `path` below `base`, by [`canonical`] forms: `a/b` for
+/// `s3://b/v/a/b` under `s3://b/v`. `None` for `base` itself or a path
+/// outside it. A trailing `/` on `path` is kept, so a prefix (`a/`) never
+/// equals a key (`a`).
+pub fn relative_to(path: &str, base: &str) -> Option<String> {
+    let (path, base) = (canonical(path), canonical(base));
+    let base = trim(&base);
+    if base.is_empty() {
+        return None;
+    }
+    path.strip_prefix(base)?
+        .strip_prefix('/')
+        .filter(|rest| !rest.is_empty())
+        .map(str::to_owned)
+}
+
 /// Two paths overlap when either is within the other.
 pub fn overlaps(a: &str, b: &str) -> bool {
     is_within(a, b) || is_within(b, a)
@@ -183,6 +199,26 @@ mod tests {
         assert!(!is_within("s3://b/org", "s3://b/org/x"));
         assert!(!is_within("s3://b-other/x", "s3://b"));
         assert!(!is_within("s3://b/x", ""));
+    }
+
+    #[test]
+    fn relative_to_gives_the_exact_key_below_a_base() {
+        let r = |p, b| relative_to(p, b);
+        assert_eq!(r("s3://b/v/a/b", "s3://b/v").as_deref(), Some("a/b"));
+        assert_eq!(r("s3://b/v/a", "s3://b/v/").as_deref(), Some("a"));
+        assert_eq!(r("s3a://b/v/a", "s3://b/v").as_deref(), Some("a"));
+        assert_eq!(r("/w/v/a", "file:///w/v").as_deref(), Some("a"));
+        // A trailing '/' is kept: a prefix is not the key.
+        assert_eq!(r("s3://b/v/a/", "s3://b/v").as_deref(), Some("a/"));
+        for (p, b) in [
+            ("s3://b/v", "s3://b/v"),
+            ("s3://b/v/", "s3://b/v"),
+            ("s3://b/v2/a", "s3://b/v"),
+            ("s3://b/a", "s3://b/v"),
+            ("s3://b/v/a", ""),
+        ] {
+            assert_eq!(r(p, b), None, "{p} under {b}");
+        }
     }
 
     #[test]

@@ -12,3 +12,4 @@ pub mod staging;
 pub mod table;
 pub mod user;
 pub mod volume;
+pub mod volume_file;

@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use uc_auth::UcClaims;
-use uc_db::repos::{external_location, location};
+use uc_db::repos::{external_location, location, volume_file};
 use uc_errors::{ErrorCode, UcError};
 use uc_types::Privilege;
 use uuid::Uuid;
@@ -181,7 +181,9 @@ impl std::fmt::Display for Need {
 /// Authorize path credentials for `url`, as upstream does: if a securable
 /// holds the path, its own privilege decides (the privilege its own credential
 /// endpoint asks for); only a path no securable holds falls back to
-/// READ_FILES / WRITE_FILES on the external location covering it. A path that
+/// READ_FILES / WRITE_FILES on the external location covering it. Inside a
+/// volume, a file object registered at exactly the path is a second way in
+/// (see [`file_grant_allows`]). A path that
 /// contains a securable, or lies in a storage root's managed area outside any
 /// securable, is refused: it would reach data the securables' privileges guard.
 ///
@@ -241,14 +243,23 @@ pub async fn authorize_path(
                 )))
             }
         };
-        return if need.met(state, user_id, o.id).await? {
-            Ok(())
-        } else {
-            Err(UcError::permission_denied(format!(
-                "{need} on the {} at '{}' is required for path '{url}'",
-                o.kind, o.url
-            )))
-        };
+        if need.met(state, user_id, o.id).await? {
+            return Ok(());
+        }
+        if o.kind == "volume" {
+            if file_grant_allows(state, user_id, o.id, &o.url, url, write).await? {
+                return Ok(());
+            }
+            return Err(UcError::permission_denied(format!(
+                "{need} on the volume at '{}', or {} on a file object registered at exactly '{url}', is required",
+                o.url,
+                if write { "READ_FILES and WRITE_FILES" } else { "READ_FILES" },
+            )));
+        }
+        return Err(UcError::permission_denied(format!(
+            "{need} on the {} at '{}' is required for path '{url}'",
+            o.kind, o.url
+        )));
     }
     if let Some(o) = owners.iter().find(|o| is_area(o)) {
         return Err(UcError::permission_denied(format!(
@@ -283,6 +294,42 @@ pub async fn authorize_path(
             loc.name
         )))
     }
+}
+
+/// Whether the file object registered at exactly `url` inside the volume at
+/// `volume_url` authorizes the caller: `READ_FILES` to read, and
+/// `WRITE_FILES` as well to write (as a volume needs READ_VOLUME and
+/// WRITE_VOLUME). Exact keys only: the volume root, a parent, a prefix
+/// (`key/`) or an unregistered key match no object.
+async fn file_grant_allows(
+    state: &AppState,
+    user_id: Uuid,
+    volume_id: Uuid,
+    volume_url: &str,
+    url: &str,
+    write: bool,
+) -> Result<bool, UcError> {
+    let Some(path) = location::relative_to(url, volume_url) else {
+        return Ok(false);
+    };
+    let Some(file) = volume_file::find(&state.pool, volume_id, &path).await? else {
+        return Ok(false);
+    };
+    let needed: &[Privilege] = if write {
+        &[Privilege::ReadFiles, Privilege::WriteFiles]
+    } else {
+        &[Privilege::ReadFiles]
+    };
+    for p in needed {
+        if !state
+            .authorizer
+            .authorize(user_id, file.id, p.clone())
+            .await?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The location to re-check inside the store commit that creates the
