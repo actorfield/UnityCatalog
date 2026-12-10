@@ -138,17 +138,23 @@ pub async fn get(
     let privilege_assignments: Vec<PrivilegeAssignment> =
         if let Some(ref principal) = params.principal {
             // Named as a grant names them; an unknown principal holds nothing.
+            // Its own grants, then each of its groups', every one under the
+            // principal holding it, so it is clear whom to revoke from.
             match resolve_principal(&state, principal).await {
                 Ok(p) => {
-                    let privs = state
-                        .authorizer
-                        .list_privileges(p.id(), resource_id)
-                        .await?;
-                    if privs.is_empty() {
-                        vec![]
-                    } else {
-                        vec![assignment(p.name(), &privs)]
+                    let mut holders = vec![p.id()];
+                    holders.extend(state.authorizer.groups_of(p.id()).await?);
+                    let mut grants = Vec::with_capacity(holders.len());
+                    for holder in holders {
+                        let privs = state
+                            .authorizer
+                            .list_privileges(holder, resource_id)
+                            .await?;
+                        if !privs.is_empty() {
+                            grants.push((holder, privs));
+                        }
                     }
+                    grants_to_assignments(&state, grants).await?
                 }
                 Err(e) if e.code == uc_errors::ErrorCode::NotFound => vec![],
                 Err(e) => return Err(e),

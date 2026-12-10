@@ -19,6 +19,42 @@ pub struct ListParams {
     pub count: Option<i32>,
 }
 
+/// The SCIM filters `GET /Users` serves: one user by `externalId` (the OIDC
+/// subject) or by `userName`. Any other is refused, not ignored, so a client
+/// never takes the whole list for a match.
+#[derive(Debug, PartialEq)]
+enum UserFilter<'a> {
+    ExternalId(&'a str),
+    UserName(&'a str),
+}
+
+impl<'a> UserFilter<'a> {
+    fn parse(filter: &'a str) -> Result<Self, UcError> {
+        let unsupported = || {
+            UcError::invalid_argument(format!(
+                "unsupported filter '{filter}': use externalId eq \"<value>\" or userName eq \"<value>\""
+            ))
+        };
+        let mut parts = filter.trim().splitn(3, ' ');
+        let (Some(attr), Some(op), Some(value)) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(unsupported());
+        };
+        let value = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .ok_or_else(unsupported)?;
+        if !op.eq_ignore_ascii_case("eq") {
+            return Err(unsupported());
+        }
+        // SCIM attribute names are case-insensitive.
+        match attr.to_ascii_lowercase().as_str() {
+            "externalid" => Ok(UserFilter::ExternalId(value)),
+            "username" => Ok(UserFilter::UserName(value)),
+            _ => Err(unsupported()),
+        }
+    }
+}
+
 pub async fn create_user(
     State(state): State<AppState>,
     Extension(claims): Extension<Arc<UcClaims>>,
@@ -76,8 +112,23 @@ pub async fn list_users(
 ) -> Result<Json<UserResourceList>, UcError> {
     // As upstream, managing users is for the metastore admin alone.
     require_metastore_admin(&state, &claims).await?;
-    let max = params.count.unwrap_or(50) as i64;
-    let (rows, _) = user::list(&state.pool, None, max).await?;
+    let rows = match params.filter.as_deref() {
+        Some(filter) => match UserFilter::parse(filter)? {
+            UserFilter::ExternalId(v) => user::get_by_external_id(&state.pool, v)
+                .await?
+                .into_iter()
+                .collect(),
+            UserFilter::UserName(v) => match user::get_by_name(&state.pool, v).await {
+                Ok(row) => vec![row],
+                Err(e) if e.code == uc_errors::ErrorCode::NotFound => vec![],
+                Err(e) => return Err(e),
+            },
+        },
+        None => {
+            let max = params.count.unwrap_or(50) as i64;
+            user::list(&state.pool, None, max).await?.0
+        }
+    };
     let resources = rows
         .into_iter()
         .map(|r| UserResource {

@@ -88,8 +88,11 @@ pub struct UserResource {
 pub struct UserResourceList {
     #[serde(rename = "Resources")]
     pub resources: Vec<UserResource>,
+    #[serde(rename = "totalResults", alias = "total_results")]
     pub total_results: i32,
+    #[serde(rename = "startIndex", alias = "start_index")]
     pub start_index: i32,
+    #[serde(rename = "itemsPerPage", alias = "items_per_page")]
     pub items_per_page: i32,
     pub schemas: Vec<String>,
 }

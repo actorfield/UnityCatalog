@@ -58,6 +58,8 @@ pub trait Authorizer: Send + Sync {
     async fn remove_member(&self, group: Uuid, member: Uuid) -> Result<(), UcError>;
     /// The members of `group`.
     async fn members(&self, group: Uuid) -> Result<Vec<Uuid>, UcError>;
+    /// The groups `member` belongs to.
+    async fn groups_of(&self, member: Uuid) -> Result<Vec<Uuid>, UcError>;
     /// Forget a deleted group: its memberships and every grant to it.
     async fn remove_group(&self, group: Uuid) -> Result<(), UcError>;
     /// Forget a deleted user's memberships.
@@ -389,6 +391,19 @@ impl Authorizer for UcAuthorizer {
             .collect())
     }
 
+    async fn groups_of(&self, member: Uuid) -> Result<Vec<Uuid>, UcError> {
+        let enforcer = self.enforcer.read().await;
+        let member = member.to_string();
+        Ok(enforcer
+            .get_named_grouping_policy("g")
+            .iter()
+            .filter_map(|row| match row.as_slice() {
+                [g, m, ..] if *m == member => g.parse().ok(),
+                _ => None,
+            })
+            .collect())
+    }
+
     async fn remove_group(&self, group: Uuid) -> Result<(), UcError> {
         let mut enforcer = self.enforcer.write().await;
         let id = group.to_string();
@@ -479,6 +494,9 @@ impl Authorizer for AllowingAuthorizer {
         Ok(())
     }
     async fn members(&self, _g: Uuid) -> Result<Vec<Uuid>, UcError> {
+        Ok(vec![])
+    }
+    async fn groups_of(&self, _m: Uuid) -> Result<Vec<Uuid>, UcError> {
         Ok(vec![])
     }
     async fn remove_group(&self, _g: Uuid) -> Result<(), UcError> {
@@ -635,10 +653,13 @@ mod tests {
             "only what the group was granted"
         );
         assert_eq!(auth.members(group).await.unwrap(), [ann]);
+        assert_eq!(auth.groups_of(ann).await.unwrap(), [group]);
+        assert!(auth.groups_of(bob).await.unwrap().is_empty());
 
         auth.remove_member(group, ann).await.unwrap();
         assert!(!can_read(ann).await, "removal takes effect at once");
         assert!(auth.members(group).await.unwrap().is_empty());
+        assert!(auth.groups_of(ann).await.unwrap().is_empty());
     }
 
     #[tokio::test]

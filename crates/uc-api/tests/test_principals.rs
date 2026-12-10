@@ -601,3 +601,44 @@ async fn an_external_id_that_belongs_to_another_scim_user_is_refused() {
         "ann's row is untouched"
     );
 }
+
+// ── Finding a user by SCIM filter ────────────────────────────────────────────
+
+async fn users(app: &RbacApp, filter: &str) -> (StatusCode, Value) {
+    let q = filter.replace(' ', "%20").replace('"', "%22");
+    app.call(
+        ADMIN,
+        "GET",
+        &format!("{CTRL}/scim2/Users?filter={q}"),
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_user_is_found_by_external_id_or_user_name_and_other_filters_are_refused() {
+    let app = setup().await;
+    for filter in [
+        r#"externalId eq "ann-sub""#,
+        r#"userName eq "ann@x.test""#,
+        r#"externalid EQ "ann-sub""#,
+    ] {
+        let (s, b) = users(&app, filter).await;
+        assert_eq!(s, StatusCode::OK, "{filter}: {b}");
+        assert_eq!(b["totalResults"], 1, "{filter}: {b}");
+        assert_eq!(b["Resources"][0]["externalId"], "ann-sub", "{filter}: {b}");
+    }
+
+    let (s, b) = users(&app, r#"externalId eq "nobody""#).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["totalResults"], 0, "{b}");
+
+    for filter in [
+        r#"displayName eq "ann""#,
+        r#"externalId co "ann""#,
+        "externalId eq ann-sub",
+    ] {
+        let (s, b) = users(&app, filter).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{filter}: {b}");
+    }
+}

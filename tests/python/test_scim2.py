@@ -63,7 +63,7 @@ async def test_scim2_user_list(api_client):
         result = ctrl_get("/scim2/Users")
         usernames = {u["userName"] for u in result["Resources"]}
         assert "scim_list@example.com" in usernames
-        assert result["total_results"] >= 1
+        assert result["totalResults"] >= 1
     finally:
         ctrl_delete(f"/scim2/Users/{uid}")
 
