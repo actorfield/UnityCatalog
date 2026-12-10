@@ -71,15 +71,17 @@ pub async fn create(
     }
     let id = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp_millis();
+    // The creator is both: they own it (granted OWNER below) and made it.
     let creator = auth_principal(&state, &claims);
+    let (owner, created_by) = (creator.as_deref(), creator.as_deref());
 
     let row = catalog::create_claiming(
         &state.pool,
         id,
         &req.name,
         req.comment.as_deref(),
-        None,
-        creator.as_deref(),
+        owner,
+        created_by,
         req.storage_root.as_deref(),
         now,
         claim(&state, req.storage_root.as_deref()),

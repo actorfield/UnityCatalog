@@ -308,6 +308,37 @@ async fn an_owner_set_by_name_is_stored_by_id_and_an_unknown_one_is_404() {
     assert_eq!(row.owner, Some(ann.id.to_string()), "unchanged");
 }
 
+/// Catalogs, schemas and models record their creator as owner, as tables,
+/// volumes and functions do; the creator holds OWNER on each.
+#[tokio::test]
+async fn catalogs_schemas_and_models_record_an_owner() {
+    let app = setup().await;
+    let schema = anns_schema(&app).await;
+    assert_eq!(schema["owner"], "ann@x.test", "{schema}");
+    let model = ok(
+        &app,
+        "ann-sub",
+        "POST",
+        &format!("{UC}/models"),
+        Some(json!({"name": "m", "catalog_name": "c", "schema_name": "s"})),
+    )
+    .await;
+    assert_eq!(model["owner"], "ann@x.test", "{model}");
+    let catalog = ok(
+        &app,
+        ADMIN,
+        "POST",
+        &format!("{UC}/catalogs"),
+        Some(json!({"name": "c2"})),
+    )
+    .await;
+    assert_eq!(catalog["owner"], ADMIN, "{catalog}");
+    for (path, name) in [("schemas", "c.s"), ("models", "c.s.m"), ("catalogs", "c2")] {
+        let got = ok(&app, ADMIN, "GET", &format!("{UC}/{path}/{name}"), None).await;
+        assert!(got["owner"].is_string(), "{path}: {got}");
+    }
+}
+
 /// A name written before ids were stored is shown as it was written.
 #[tokio::test]
 async fn a_value_from_before_ids_is_shown_as_stored() {

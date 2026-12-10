@@ -68,7 +68,8 @@ pub async fn create_model(
         id,
         schema_id: schema.id,
         name: req.name.clone(),
-        owner: None,
+        // The creator is granted OWNER below; record it so get/list show it.
+        owner: auth_principal(&state, &claims),
         created_at: Some(now),
         created_by: auth_principal(&state, &claims),
         updated_at: None,
