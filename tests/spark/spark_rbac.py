@@ -190,10 +190,37 @@ def as_outsider():
     print("ok   outsider: the table is unchanged (owner, and the writer's 3 rows)")
 
 
+MANAGED = f"{CATALOG}.{SCHEMA}.managed_events"
+
+
+def managed():
+    """A managed Delta table: created through a staging table, written and
+    read back through the commits API, as the connector does by default."""
+    spark = session(WRITER)
+    spark.sql(f"CREATE TABLE {MANAGED} (id INT, name STRING) USING delta")
+    print(f"ok   writer: created managed table {MANAGED}")
+    spark.sql(f"INSERT INTO {MANAGED} VALUES (1, 'a'), (2, 'b')")
+    spark.sql(f"INSERT INTO {MANAGED} VALUES (3, 'c')")
+    spark = session(WRITER)
+    rows = sorted(tuple(r) for r in spark.sql(f"SELECT id, name FROM {MANAGED}").collect())
+    assert rows == [(1, "a"), (2, "b"), (3, "c")], rows
+    print("ok   writer: two inserts into the managed table, read back 3 rows in a new session")
+    table = must(WRITER, "GET", f"/tables/{MANAGED}")
+    assert table["table_type"] == "MANAGED", table
+    assert table["owner"] == WRITER, table
+
+    spark = session(OUTSIDER)
+    expect_denied("outsider: managed SELECT", lambda: spark.sql(f"SELECT * FROM {MANAGED}").collect())
+    expect_denied(
+        "outsider: managed INSERT", lambda: spark.sql(f"INSERT INTO {MANAGED} VALUES (9, 'x')")
+    )
+
+
 def main():
     setup()
     as_writer()
     as_outsider()
+    managed()
     spark = SparkSession.getActiveSession()
     if spark is not None:
         spark.stop()
