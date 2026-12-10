@@ -152,19 +152,25 @@ pub async fn resolve_principal(
         .ok_or_else(|| UcError::not_found("User", name))
 }
 
-/// [`resolve_principal`], for a grant: a name that matches no user is created
-/// as an `external_id`, so a service account can be granted before its first
-/// login, unless it is an email (contains `@`). An unknown email is refused
-/// with 404, so a typo fails instead of granting to nobody. Returns `None`
-/// for a name still to be created, so a caller can check every principal
-/// before writing anything.
-pub async fn resolve_grantee(
-    state: &AppState,
-    name: &str,
-) -> Result<Option<uc_db::models::user::UserRow>, UcError> {
+/// Who a grant is for.
+pub enum Grantee {
+    Existing(uc_db::models::user::UserRow),
+    /// No user has this name yet. It isn't an email, so it is a principal
+    /// not yet logged in, such as a service account: created by its
+    /// `external_id` when the grant is written.
+    ToCreate,
+}
+
+/// [`resolve_principal`], for a grant. An unknown email (contains `@`) is
+/// refused with 404, so a typo fails instead of granting to nobody; any
+/// other unknown name is [`Grantee::ToCreate`]. Nothing is written, so a
+/// caller can check every principal in a request before writing any.
+pub async fn resolve_grantee(state: &AppState, name: &str) -> Result<Grantee, UcError> {
     match resolve_principal(state, name).await {
-        Ok(u) => Ok(Some(u)),
-        Err(e) if e.code == uc_errors::ErrorCode::NotFound && !name.contains('@') => Ok(None),
+        Ok(u) => Ok(Grantee::Existing(u)),
+        Err(e) if e.code == uc_errors::ErrorCode::NotFound && !name.contains('@') => {
+            Ok(Grantee::ToCreate)
+        }
         Err(e) => Err(e),
     }
 }
@@ -172,8 +178,9 @@ pub async fn resolve_grantee(
 /// A checked ownership transfer, applied with [`OwnerTransfer::apply`] once
 /// the object's row is updated, so a failed update leaves the grants alone.
 pub struct OwnerTransfer {
-    /// The name to store in the object's `owner` field.
-    pub name: String,
+    /// What the object's `owner` field stores: the new owner's id (with auth
+    /// off, the name the request gave).
+    pub stored_owner: String,
     /// The new owner's user id; `None` when auth is disabled.
     target: Option<Uuid>,
 }
@@ -211,7 +218,7 @@ pub async fn check_owner_transfer(
     }
     if !state.auth_enabled {
         return Ok(Some(OwnerTransfer {
-            name: new_owner.to_string(),
+            stored_owner: new_owner.to_string(),
             target: None,
         }));
     }
@@ -239,7 +246,7 @@ pub async fn check_owner_transfer(
         ));
     }
     Ok(Some(OwnerTransfer {
-        name: target.id.to_string(),
+        stored_owner: target.id.to_string(),
         target: Some(target.id),
     }))
 }
@@ -320,11 +327,12 @@ pub fn auth_principal(state: &AppState, claims: &UcClaims) -> Option<String> {
     if !state.auth_enabled {
         return None;
     }
-    Some(
-        claims
-            .user_id
-            .map_or_else(|| claims.sub.clone(), |id| id.to_string()),
-    )
+    let id = match claims.user_id {
+        Some(id) => id.to_string(),
+        // A token the middleware resolved to no user row: keep its subject.
+        None => claims.sub.clone(),
+    };
+    Some(id)
 }
 
 /// The `owner` to store for a name a request gives: the user's id, resolved
@@ -342,17 +350,28 @@ pub async fn owner_to_store(
     }
 }
 
-/// A response that names principals in its `owner`, `created_by` and
-/// `updated_by` fields.
+/// The fields of a response that name a principal.
+pub struct PrincipalFields<'a> {
+    /// `None` for a response with no owner (a model version).
+    pub owner: Option<&'a mut Option<String>>,
+    pub created_by: &'a mut Option<String>,
+    pub updated_by: &'a mut Option<String>,
+}
+
+/// A response that names principals.
 pub trait NamesPrincipals {
-    fn principal_fields(&mut self) -> [Option<&mut Option<String>>; 3];
+    fn principal_fields(&mut self) -> PrincipalFields<'_>;
 }
 
 macro_rules! names_principals {
     ($($t:ty),* $(,)?) => {$(
         impl NamesPrincipals for $t {
-            fn principal_fields(&mut self) -> [Option<&mut Option<String>>; 3] {
-                [Some(&mut self.owner), Some(&mut self.created_by), Some(&mut self.updated_by)]
+            fn principal_fields(&mut self) -> PrincipalFields<'_> {
+                PrincipalFields {
+                    owner: Some(&mut self.owner),
+                    created_by: &mut self.created_by,
+                    updated_by: &mut self.updated_by,
+                }
             }
         }
     )*};
@@ -370,8 +389,12 @@ names_principals!(
 );
 
 impl NamesPrincipals for uc_openapi::catalog::ModelVersionInfo {
-    fn principal_fields(&mut self) -> [Option<&mut Option<String>>; 3] {
-        [None, Some(&mut self.created_by), Some(&mut self.updated_by)]
+    fn principal_fields(&mut self) -> PrincipalFields<'_> {
+        PrincipalFields {
+            owner: None,
+            created_by: &mut self.created_by,
+            updated_by: &mut self.updated_by,
+        }
     }
 }
 
@@ -382,7 +405,15 @@ pub async fn name_principals<T: NamesPrincipals>(
     state: &AppState,
     info: &mut T,
 ) -> Result<(), UcError> {
-    for field in info.principal_fields().into_iter().flatten() {
+    let fields = info.principal_fields();
+    for field in [
+        fields.owner,
+        Some(fields.created_by),
+        Some(fields.updated_by),
+    ]
+    .into_iter()
+    .flatten()
+    {
         let Some(id) = field.as_deref().and_then(|v| Uuid::parse_str(v).ok()) else {
             continue;
         };

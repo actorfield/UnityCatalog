@@ -1,5 +1,5 @@
 use crate::{
-    catalog_api::helpers::{get_user, principal_name, resolve_grantee, resolve_principal},
+    catalog_api::helpers::{get_user, principal_name, resolve_grantee, resolve_principal, Grantee},
     state::AppState,
 };
 use axum::{
@@ -219,11 +219,11 @@ pub async fn update(
         plan.push((change, grantee, add, remove));
     }
     for (change, grantee, add, remove) in plan {
-        // An unknown name that isn't an email: a principal not yet logged in,
-        // such as a service account, created by its external_id.
         let user = match grantee {
-            Some(u) => u,
-            None => user::find_or_create_by_external_id(&state.pool, &change.principal).await?,
+            Grantee::Existing(u) => u,
+            Grantee::ToCreate => {
+                user::find_or_create_by_external_id(&state.pool, &change.principal).await?
+            }
         };
         for p in add {
             state.authorizer.grant(user.id, resource_id, p).await?;

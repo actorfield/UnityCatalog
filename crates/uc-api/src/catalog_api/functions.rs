@@ -237,7 +237,7 @@ pub async fn update(
         &state.pool,
         existing.id,
         req.comment.as_deref(),
-        transfer.as_ref().map(|t| t.name.as_str()),
+        transfer.as_ref().map(|t| t.stored_owner.as_str()),
         now_ms(),
         auth_principal(&state, &claims).as_deref(),
     )
