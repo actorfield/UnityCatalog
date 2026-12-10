@@ -4,6 +4,7 @@ pub mod delta_commits;
 pub mod external_locations;
 pub mod functions;
 pub mod helpers;
+pub mod locations;
 pub mod metastore;
 pub mod models;
 pub mod permissions;

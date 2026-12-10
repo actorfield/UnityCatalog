@@ -129,16 +129,36 @@ async fn temp_model_version_credentials() {
     )
     .await;
 
-    let (s, _) = post(
-        &app,
-        &format!("{UC}/temporary-model-version-credentials"),
+    let creds = |operation: &str| {
         json!({
             "catalog_name":"misc_cat","schema_name":"misc_sch","model_name":"cred_mdl",
-            "version":1,"operation":"READ_MODEL_VERSION"
-        }),
+            "version":1,"operation":operation
+        })
+    };
+    let uri = format!("{UC}/temporary-model-version-credentials");
+
+    // As upstream: write while the version is pending registration, read once
+    // it is ready, not the other way round.
+    let (s, _) = post(&app, &uri, creds("READ_MODEL_VERSION")).await;
+    assert_eq!(
+        s,
+        StatusCode::BAD_REQUEST,
+        "read before the version is ready"
+    );
+    let (s, _) = post(&app, &uri, creds("READ_WRITE_MODEL_VERSION")).await;
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, _) = patch(
+        &app,
+        &format!("{UC}/models/misc_cat.misc_sch.cred_mdl/versions/1/finalize"),
+        json!({"status":"READY"}),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
+    let (s, _) = post(&app, &uri, creds("READ_MODEL_VERSION")).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = post(&app, &uri, creds("READ_WRITE_MODEL_VERSION")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "write after finalizing");
 }
 
 // ── Delta Commits ─────────────────────────────────────────────────────────────

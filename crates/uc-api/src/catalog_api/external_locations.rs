@@ -1,4 +1,7 @@
-use crate::{catalog_api::helpers::*, state::AppState};
+use crate::{
+    catalog_api::{helpers::*, locations::validate_location},
+    state::AppState,
+};
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -30,7 +33,7 @@ pub async fn create(
     Json(req): Json<CreateExternalLocation>,
 ) -> Result<Json<ExternalLocationInfo>, UcError> {
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(
             &state,
             user.id,
@@ -39,18 +42,12 @@ pub async fn create(
         )
         .await?;
     }
+    validate_location(&req.url)?;
     let cred = credential::get_by_name(&state.pool, &req.credential_name).await?;
     // Also require OWNER or CREATE_EXTERNAL_LOCATION on the referenced credential
     if state.auth_enabled {
-        if let Ok(ref user_val) = get_user(&state, &claims.sub).await {
-            require(
-                &state,
-                user_val.id,
-                cred.id,
-                Privilege::CreateExternalLocation,
-            )
-            .await?;
-        }
+        let user = get_user(&state, &claims).await?;
+        require(&state, user.id, cred.id, Privilege::CreateExternalLocation).await?;
     }
     let id = Uuid::now_v7();
     let row = ExternalLocationRow {
@@ -67,7 +64,7 @@ pub async fn create(
     };
     let created = external_location::create(&state.pool, &row).await?;
     if state.auth_enabled {
-        if let Ok(user) = get_user(&state, &claims.sub).await {
+        if let Ok(user) = get_user(&state, &claims).await {
             state
                 .authorizer
                 .grant(user.id, id, Privilege::Owner)
@@ -120,15 +117,28 @@ pub async fn update(
     Json(req): Json<UpdateExternalLocation>,
 ) -> Result<Json<ExternalLocationInfo>, UcError> {
     let existing = external_location::get_by_name(&state.pool, &name).await?;
-    if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
-        require(&state, user.id, existing.id, Privilege::Owner).await?;
+    if let Some(ref url) = req.url {
+        validate_location(url)?;
     }
+    let user = if state.auth_enabled {
+        let user = get_user(&state, &claims).await?;
+        require(&state, user.id, existing.id, Privilege::Owner).await?;
+        Some(user)
+    } else {
+        None
+    };
     let effective_name = req.new_name.as_deref().unwrap_or(&name);
     let now = now_ms();
-    // Resolve new credential_id if credential_name is being changed
+    // A new credential needs what create asks of it: OWNER or
+    // CREATE_EXTERNAL_LOCATION on that credential.
     let new_cred_id = if let Some(ref cred_name) = req.credential_name {
-        Some(credential::get_by_name(&state.pool, cred_name).await?.id)
+        let cred = credential::get_by_name(&state.pool, cred_name).await?;
+        if let Some(ref user) = user {
+            if cred.id != existing.credential_id {
+                require(&state, user.id, cred.id, Privilege::CreateExternalLocation).await?;
+            }
+        }
+        Some(cred.id)
     } else {
         None
     };
@@ -157,7 +167,7 @@ pub async fn delete(
 ) -> Result<StatusCode, UcError> {
     if state.auth_enabled {
         let existing = external_location::get_by_name(&state.pool, &name).await?;
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(&state, user.id, existing.id, Privilege::Owner).await?;
     }
     external_location::delete(&state.pool, &name).await?;

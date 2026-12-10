@@ -1,3 +1,4 @@
+use crate::catalog_api::locations::{authorize_location, claim, LocationUse};
 use crate::{catalog_api::helpers::*, state::AppState};
 use axum::{
     extract::{Path, Query, State},
@@ -34,7 +35,7 @@ pub async fn create(
 ) -> Result<Json<TableInfo>, UcError> {
     let schema = schema::get_by_full_name(&state.pool, &req.catalog_name, &req.schema_name).await?;
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(&state, user.id, schema.id, Privilege::CreateTable).await?;
     }
 
@@ -75,7 +76,7 @@ pub async fn create(
 
                 // Validate caller owns the staging table
                 if state.auth_enabled {
-                    let user = get_user(&state, &claims.sub).await?;
+                    let user = get_user(&state, &claims).await?;
                     if !state
                         .authorizer
                         .authorize(user.id, staging.id, Privilege::Owner)
@@ -106,7 +107,10 @@ pub async fn create(
             (table_id, Some(resolved_loc))
         }
         _ => {
-            // EXTERNAL / VIEW — use provided storage_location as-is
+            // EXTERNAL / VIEW: the caller names the location, so check it.
+            if let Some(ref loc) = req.storage_location {
+                authorize_location(&state, &claims, loc, LocationUse::Table).await?;
+            }
             (Uuid::now_v7(), req.storage_location.clone())
         }
     };
@@ -138,7 +142,12 @@ pub async fn create(
         uniform_iceberg_converted_delta_version: None,
         uniform_iceberg_converted_delta_timestamp: None,
     };
-    let created = table::create(&state.pool, &row).await?;
+    // A location the caller named is re-checked inside the commit.
+    let claim = match req.table_type {
+        TableType::Managed => None,
+        _ => claim(&state, req.storage_location.as_deref()),
+    };
+    let created = table::create_claiming(&state.pool, &row, claim).await?;
     // Insert columns
     if let Some(ref cols) = req.columns {
         let col_rows: Vec<ColumnRow> = cols
@@ -176,7 +185,7 @@ pub async fn create(
         property::replace(&state.pool, id, "table", props).await?;
     }
     if state.auth_enabled {
-        if let Ok(user) = get_user(&state, &claims.sub).await {
+        if let Ok(user) = get_user(&state, &claims).await {
             state
                 .authorizer
                 .grant(user.id, id, Privilege::Owner)
@@ -215,7 +224,7 @@ pub async fn list(
         table::list(&state.pool, schema.id, params.page_token.as_deref(), max).await?;
     // #1105: filter to only tables the caller can see when auth is enabled
     let principal = if state.auth_enabled {
-        get_user(&state, &claims.sub).await.ok().map(|u| u.id)
+        get_user(&state, &claims).await.ok().map(|u| u.id)
     } else {
         None
     };
@@ -268,7 +277,7 @@ pub async fn delete(
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let row = table::get_by_schema_and_name(&state.pool, schema.id, tbl).await?;
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require_any(
             &state,
             user.id,

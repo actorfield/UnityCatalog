@@ -34,7 +34,7 @@ pub async fn create(
     let fi = req.function_info;
     let schema = schema::get_by_full_name(&state.pool, &fi.catalog_name, &fi.schema_name).await?;
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(&state, user.id, schema.id, Privilege::CreateFunction).await?;
     }
     validate_sql_name(&fi.name)?;
@@ -100,7 +100,7 @@ pub async fn create(
         property::replace(&state.pool, id, "function", props).await?;
     }
     if state.auth_enabled {
-        if let Ok(user) = get_user(&state, &claims.sub).await {
+        if let Ok(user) = get_user(&state, &claims).await {
             state
                 .authorizer
                 .grant(user.id, id, Privilege::Owner)
@@ -139,7 +139,7 @@ pub async fn list(
         function::list(&state.pool, schema.id, params.page_token.as_deref(), max).await?;
     // #1105: filter to only functions the caller can see when auth is enabled
     let principal = if state.auth_enabled {
-        get_user(&state, &claims.sub).await.ok().map(|u| u.id)
+        get_user(&state, &claims).await.ok().map(|u| u.id)
     } else {
         None
     };
@@ -192,7 +192,7 @@ pub async fn update(
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let existing = function::get_by_schema_and_name(&state.pool, schema.id, func).await?;
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require_any(
             &state,
             user.id,
@@ -235,7 +235,7 @@ pub async fn delete(
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let existing = function::get_by_schema_and_name(&state.pool, schema.id, func).await?;
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require_any(
             &state,
             user.id,

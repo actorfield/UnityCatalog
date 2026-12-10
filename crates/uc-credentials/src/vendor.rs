@@ -253,21 +253,29 @@ fn is_write_operation(op: &crate::context::CredentialOperation) -> bool {
     matches!(op, crate::context::CredentialOperation::ReadWrite)
 }
 
-/// The STS session policy for `locations`: objects under each location's
-/// top-level prefix (`s3://bucket/<prefix>/...`), read-only unless `write`.
+/// The STS session policy for `locations`: the object at each location and
+/// the objects below it (`s3://bucket/<location>` and `.../<location>/...`),
+/// read-only unless `write`.
 ///
-/// The top-level prefix, not the location itself: one catalog's tables and
-/// files all sit under it, and callers use the credentials vended for one of
-/// its paths on a sibling. The role's own policy still bounds everything; a
-/// session policy can only narrow it. `None` when no location is S3-shaped
-/// with a prefix to scope to.
+/// Exactly the location the caller was authorized for, nothing wider: a
+/// broader scope would reach other securables' data under the same prefix.
+/// The role's own policy still bounds everything; a session policy can only
+/// narrow it. `None` when no location is S3-shaped with a key to scope to, or
+/// any location contains a policy wildcard or variable (`*`, `?`, `$`).
 fn session_policy(locations: &[String], write: bool) -> Option<String> {
+    // `*` and `?` are wildcards in a policy's resources and `StringLike`, and
+    // `$` starts a variable. A location carrying one would widen the scope, so
+    // refuse it outright (locations are validated against these when set; this
+    // is the second line).
+    if locations.iter().any(|l| l.contains(['*', '?', '$'])) {
+        return None;
+    }
     let mut scopes: Vec<(&str, &str)> = locations
         .iter()
         .filter_map(|l| {
             let (bucket, key) = split_s3_url(l)?;
-            let prefix = key.split('/').next().filter(|p| !p.is_empty())?;
-            Some((bucket, prefix))
+            let prefix = key.trim_end_matches('/');
+            (!prefix.is_empty()).then_some((bucket, prefix))
         })
         .collect();
     if scopes.is_empty() {
@@ -290,7 +298,10 @@ fn session_policy(locations: &[String], write: bool) -> Option<String> {
         statements.push(serde_json::json!({
             "Effect": "Allow",
             "Action": object_actions,
-            "Resource": format!("arn:aws:s3:::{bucket}/{prefix}/*"),
+            "Resource": [
+                format!("arn:aws:s3:::{bucket}/{prefix}"),
+                format!("arn:aws:s3:::{bucket}/{prefix}/*"),
+            ],
         }));
         statements.push(serde_json::json!({
             "Effect": "Allow",
@@ -411,40 +422,77 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_wildcard_or_variable_in_a_location_scopes_nothing() {
+        for bad in [
+            "s3://bkt/org/*",
+            "s3://bkt/org/t?",
+            "s3://bkt/org/${aws:username}",
+        ] {
+            let l = vec!["s3://bkt/org/ok".to_string(), bad.to_string()];
+            assert_eq!(session_policy(&l, false), None, "{bad}");
+        }
+    }
+
     fn policy(locations: &[&str], write: bool) -> serde_json::Value {
         let l: Vec<String> = locations.iter().map(|s| s.to_string()).collect();
         serde_json::from_str(&session_policy(&l, write).unwrap()).unwrap()
     }
 
     #[test]
-    fn a_read_is_scoped_to_the_locations_top_level_prefix_and_reads_only() {
-        let p = policy(&["s3://bkt/acme-inc/schemas/s1/tables/t1"], false);
+    fn a_read_is_scoped_to_exactly_the_location_and_reads_only() {
+        let p = policy(&["s3://bkt/org/schemas/s1/tables/t1"], false);
         let st = p["Statement"].as_array().unwrap();
-        assert_eq!(st[0]["Resource"], "arn:aws:s3:::bkt/acme-inc/*");
+        assert_eq!(
+            st[0]["Resource"],
+            serde_json::json!([
+                "arn:aws:s3:::bkt/org/schemas/s1/tables/t1",
+                "arn:aws:s3:::bkt/org/schemas/s1/tables/t1/*"
+            ])
+        );
         assert_eq!(st[0]["Action"], serde_json::json!(["s3:GetObject"]));
         assert_eq!(st[1]["Resource"], "arn:aws:s3:::bkt");
         assert_eq!(
             st[1]["Condition"]["StringLike"]["s3:prefix"],
-            serde_json::json!(["acme-inc", "acme-inc/*"])
+            serde_json::json!(["org/schemas/s1/tables/t1", "org/schemas/s1/tables/t1/*"])
+        );
+    }
+
+    #[test]
+    fn a_sibling_under_the_same_prefix_is_not_covered() {
+        let p = policy(&["s3://bkt/org/a"], true);
+        let text = p.to_string();
+        assert!(!text.contains("bkt/org/*"), "{text}");
+        assert!(!text.contains("bkt/org/b"), "{text}");
+    }
+
+    #[test]
+    fn a_trailing_slash_does_not_widen_or_narrow_the_scope() {
+        assert_eq!(
+            policy(&["s3://bkt/org/a/"], false),
+            policy(&["s3://bkt/org/a"], false)
         );
     }
 
     #[test]
     fn a_write_adds_put_and_delete_and_nothing_wider() {
-        let p = policy(&["s3://bkt/acme-inc/p1/uploads/x"], true);
+        let p = policy(&["s3://bkt/org/p1/uploads/x"], true);
         let actions = p["Statement"][0]["Action"].as_array().unwrap();
         assert!(actions.contains(&serde_json::json!("s3:PutObject")));
         assert!(actions.contains(&serde_json::json!("s3:DeleteObject")));
-        assert_eq!(p["Statement"][0]["Resource"], "arn:aws:s3:::bkt/acme-inc/*");
+        assert_eq!(
+            p["Statement"][0]["Resource"][1],
+            "arn:aws:s3:::bkt/org/p1/uploads/x/*"
+        );
     }
 
     #[test]
-    fn each_prefix_is_listed_once() {
-        let p = policy(&["s3://bkt/a/x", "s3://bkt/a/y", "s3://bkt/b/z"], false);
+    fn each_location_is_listed_once() {
+        let p = policy(&["s3://bkt/a/x", "s3://bkt/a/x/", "s3://bkt/b/z"], false);
         assert_eq!(
             p["Statement"].as_array().unwrap().len(),
             4,
-            "two prefixes, two statements each"
+            "two locations, two statements each"
         );
     }
 

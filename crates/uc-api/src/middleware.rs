@@ -38,6 +38,7 @@ pub async fn auth_middleware(
             iat: 0,
             jti: "disabled".to_string(),
             token_type: TokenType::Service,
+            user_id: None,
         });
         req.extensions_mut().insert(dummy);
         return next.run(req).await;
@@ -69,6 +70,12 @@ pub async fn auth_middleware(
     // are not collapsed into a single shared principal.
     let (claims, actor) = match decode_oidc_sub(oidc, &token) {
         Ok(sub) => match user::find_or_create_by_external_id(&state.pool, &sub).await {
+            // A disabled user is refused here: the claims below are marked
+            // Service, which skips the state check further down.
+            Ok(row) if !row.is_enabled() => {
+                let err = UcError::unauthenticated("User account is disabled");
+                return error_into_response(err, ErrorFormat::Catalog);
+            }
             Ok(row) => {
                 let name = row
                     .email
@@ -82,6 +89,7 @@ pub async fn auth_middleware(
                         iat: chrono::Utc::now().timestamp(),
                         jti: uuid::Uuid::now_v7().to_string(),
                         token_type: TokenType::Service,
+                        user_id: Some(row.id),
                     },
                     actor,
                 )

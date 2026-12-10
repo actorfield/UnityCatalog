@@ -30,9 +30,22 @@ fn column_prefix(table_id: Uuid) -> String {
 }
 
 pub async fn create(store: &Store, row: &TableRow) -> Result<TableRow, UcError> {
+    create_claiming(store, row, None).await
+}
+
+/// [`create`], re-checking inside the commit that `claim`, a location the
+/// caller chose, is still free (see `location::check_claim`).
+pub async fn create_claiming(
+    store: &Store,
+    row: &TableRow,
+    claim: Option<&str>,
+) -> Result<TableRow, UcError> {
     let row = row.clone();
     store
         .commit("CREATE TABLE", |snap| {
+            if let Some(url) = claim {
+                super::location::check_claim(snap, url)?;
+            }
             if snap
                 .get_by_natural_key(EntityKind::Table, &nk(row.schema_id, &row.name))
                 .is_some()

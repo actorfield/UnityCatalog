@@ -33,6 +33,36 @@ pub async fn create(
     storage_root: Option<&str>,
     created_at: i64,
 ) -> Result<SchemaRow, UcError> {
+    create_claiming(
+        store,
+        id,
+        catalog_id,
+        name,
+        comment,
+        owner,
+        created_by,
+        storage_root,
+        created_at,
+        None,
+    )
+    .await
+}
+
+/// [`create`], re-checking inside the commit that `claim`, a storage root the
+/// caller chose, is still free (see `location::check_claim`).
+#[allow(clippy::too_many_arguments)]
+pub async fn create_claiming(
+    store: &Store,
+    id: Uuid,
+    catalog_id: Uuid,
+    name: &str,
+    comment: Option<&str>,
+    owner: Option<&str>,
+    created_by: Option<&str>,
+    storage_root: Option<&str>,
+    created_at: i64,
+    claim: Option<&str>,
+) -> Result<SchemaRow, UcError> {
     let row = SchemaRow {
         id,
         catalog_id,
@@ -49,6 +79,9 @@ pub async fn create(
 
     store
         .commit("CREATE SCHEMA", |snap| {
+            if let Some(url) = claim {
+                super::location::check_claim(snap, url)?;
+            }
             if snap
                 .get_by_natural_key(EntityKind::Schema, &nk(catalog_id, name))
                 .is_some()

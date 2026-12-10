@@ -1,4 +1,5 @@
 use crate::catalog_api::helpers::*;
+use crate::catalog_api::locations::{authorize_location, claim, LocationUse};
 use crate::state::AppState;
 use axum::{
     extract::{Path, Query, State},
@@ -27,13 +28,16 @@ pub async fn create(
 ) -> Result<Json<SchemaInfo>, UcError> {
     let catalog = catalog::get_by_name(&state.pool, &req.catalog_name).await?;
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(&state, user.id, catalog.id, Privilege::CreateSchema).await?;
     }
     validate_sql_name(&req.name)?;
+    if let Some(ref root) = req.storage_root {
+        authorize_location(&state, &claims, root, LocationUse::StorageRoot).await?;
+    }
     let id = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp_millis();
-    let row = schema::create(
+    let row = schema::create_claiming(
         &state.pool,
         id,
         catalog.id,
@@ -43,13 +47,14 @@ pub async fn create(
         auth_sub(&state, &claims),
         req.storage_root.as_deref(),
         now,
+        claim(&state, req.storage_root.as_deref()),
     )
     .await?;
     if let Some(ref props) = req.properties {
         property::replace(&state.pool, id, "schema", props).await?;
     }
     if state.auth_enabled {
-        if let Ok(user) = get_user(&state, &claims.sub).await {
+        if let Ok(user) = get_user(&state, &claims).await {
             state
                 .authorizer
                 .grant(user.id, id, Privilege::Owner)
@@ -80,7 +85,7 @@ pub async fn list(
         schema::list(&state.pool, catalog.id, params.page_token.as_deref(), max).await?;
     // #1105: filter to only schemas the caller can see
     let principal = if state.auth_enabled {
-        get_user(&state, &claims.sub).await.ok().map(|u| u.id)
+        get_user(&state, &claims).await.ok().map(|u| u.id)
     } else {
         None
     };
@@ -129,7 +134,7 @@ pub async fn update(
     let (cat, sch) = split2(&full_name)?;
     let existing = schema::get_by_full_name(&state.pool, cat, sch).await?;
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(&state, user.id, existing.id, Privilege::Owner).await?;
     }
     let now = chrono::Utc::now().timestamp_millis();
@@ -168,7 +173,7 @@ pub async fn delete(
     let (cat, sch) = split2(&full_name)?;
     let existing = schema::get_by_full_name(&state.pool, cat, sch).await?;
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(&state, user.id, existing.id, Privilege::Owner).await?;
     }
 

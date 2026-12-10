@@ -24,7 +24,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/1.0/unity-control/scim2/Me",
-            get(scim2::get_me).patch(scim2::patch_me),
+            // No PATCH, as upstream: a user may not re-enable themselves.
+            get(scim2::get_me),
         )
         .layer(middleware::from_fn(inject_control_format))
         .with_state(state)

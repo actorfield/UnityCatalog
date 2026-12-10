@@ -21,9 +21,22 @@ fn prefix(schema_id: Uuid) -> String {
 }
 
 pub async fn create(store: &Store, row: &VolumeRow) -> Result<VolumeRow, UcError> {
+    create_claiming(store, row, None).await
+}
+
+/// [`create`], re-checking inside the commit that `claim`, a location the
+/// caller chose, is still free (see `location::check_claim`).
+pub async fn create_claiming(
+    store: &Store,
+    row: &VolumeRow,
+    claim: Option<&str>,
+) -> Result<VolumeRow, UcError> {
     let row = row.clone();
     store
         .commit("CREATE VOLUME", |snap| {
+            if let Some(url) = claim {
+                super::location::check_claim(snap, url)?;
+            }
             if snap
                 .get_by_natural_key(EntityKind::Volume, &nk(row.schema_id, &row.name))
                 .is_some()

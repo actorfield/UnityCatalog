@@ -833,6 +833,11 @@ pub enum CredentialOperation {
     WriteVolume,
     ReadModelVersion,
     ReadWriteModelVersion,
+    /// Path operations, as clients send them to temporary-path-credentials.
+    PathRead,
+    PathReadWrite,
+    /// Credentials to create an external table at a path no securable holds.
+    PathCreateTable,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

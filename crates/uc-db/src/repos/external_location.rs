@@ -4,7 +4,7 @@
 use crate::models::external_location::ExternalLocationRow;
 use crate::store::action::{Action, EntityKind};
 use crate::store::row::Row;
-use crate::store::Store;
+use crate::store::{Snapshot, Store};
 use uc_errors::{ErrorCode, UcError};
 use uuid::Uuid;
 
@@ -28,6 +28,7 @@ pub async fn create(
                     format!("External location '{}' already exists", row.name),
                 ));
             }
+            check_url_free(snap, &row.url, None)?;
             let body = serde_json::to_value(&row)
                 .map_err(|e| UcError::new(ErrorCode::Internal, e.to_string()))?;
             Ok((
@@ -93,8 +94,23 @@ pub async fn delete(store: &Store, name: &str) -> Result<(), UcError> {
         .await
 }
 
-/// Longest-prefix match, replacing
-/// `WHERE $1 LIKE (url || '%') ORDER BY LENGTH(url) DESC LIMIT 1`.
+/// External locations may not overlap, or the location covering a path, and so
+/// the credential and grants that apply to it, would be a matter of length.
+fn check_url_free(snap: &Snapshot, url: &str, except: Option<Uuid>) -> Result<(), UcError> {
+    for v in snap.iter(EntityKind::ExternalLocation) {
+        let other = row_of(v)?;
+        if Some(other.id) != except && super::location::overlaps(url, &other.url) {
+            return Err(UcError::invalid_argument(format!(
+                "url '{url}' overlaps external location '{}' ('{}')",
+                other.name, other.url
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The external location covering `path`, longest first. Matches on segment
+/// boundaries: `s3://b/org` covers `s3://b/org/x`, not `s3://b/org2/x`.
 ///
 /// Ties on url length were resolved arbitrarily by SQLite; broken by id here so
 /// the same path always resolves to the same location.
@@ -107,7 +123,7 @@ pub async fn find_by_path_prefix(
         .iter(EntityKind::ExternalLocation)
         .map(row_of)
         .collect::<Result<Vec<_>, _>>()?;
-    candidates.retain(|l| path.starts_with(&l.url));
+    candidates.retain(|l| super::location::is_within(path, &l.url));
     candidates.sort_by(|a, b| b.url.len().cmp(&a.url.len()).then_with(|| a.id.cmp(&b.id)));
     Ok(candidates.into_iter().next())
 }
@@ -147,6 +163,26 @@ pub async fn update(
                 row.name = target.to_string();
             }
             if let Some(u) = url {
+                let same = super::location::is_within(u, &row.url)
+                    && super::location::is_within(&row.url, u);
+                if !same {
+                    check_url_free(snap, u, Some(row.id))?;
+                    // Moving a location in use would leave its securables
+                    // uncovered, and moving one over securables would hand
+                    // READ_FILES/WRITE_FILES holders paths they never had.
+                    for (which, path) in [("current", row.url.as_str()), ("new", u)] {
+                        if let Some(o) = super::location::overlapping_in(snap, path)
+                            .into_iter()
+                            .next()
+                        {
+                            return Err(UcError::invalid_argument(format!(
+                                "cannot change the url of external location '{}': its {which} url \
+                                 '{path}' overlaps the location of a {} ('{}')",
+                                row.name, o.kind, o.url
+                            )));
+                        }
+                    }
+                }
                 row.url = u.to_string();
             }
             if let Some(c) = comment {
