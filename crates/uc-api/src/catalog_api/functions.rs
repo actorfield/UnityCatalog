@@ -7,6 +7,7 @@ use axum::{
 use std::sync::Arc;
 use uc_auth::UcClaims;
 use uc_db::{
+    managed_storage,
     models::function::{FunctionParamRow, FunctionRow},
     repos::{function, property, schema},
 };
@@ -39,8 +40,21 @@ pub async fn create(
     }
     validate_sql_name(&fi.name)?;
     state.limits.function(&fi)?;
+    // Managed only, as models: credentials are vended for the location, so a
+    // caller must not choose it.
+    if fi.storage_location.is_some() {
+        return Err(UcError::invalid_argument(
+            "storage_location is not accepted for a function; \
+             it is derived from the schema's or catalog's storage root",
+        ));
+    }
     let id = Uuid::now_v7();
     let now = now_ms();
+    let storage_location =
+        managed_storage::resolve_storage_root(&state.pool, &fi.catalog_name, &fi.schema_name)
+            .await
+            .ok()
+            .map(|root| managed_storage::managed_function_location(&root, schema.id, id));
     let row = FunctionRow {
         id,
         schema_id: schema.id,
@@ -66,6 +80,7 @@ pub async fn create(
         sql_data_access: fi.sql_data_access.clone(),
         security_type: fi.security_type.clone(),
         specific_name: fi.specific_name.clone(),
+        storage_location,
     };
     let created = function::create(&state.pool, &row).await?;
     // Insert input params
@@ -346,5 +361,6 @@ fn to_function_info(
         updated_by: r.updated_by,
         function_id: Some(r.id),
         external_language: r.external_language,
+        storage_location: r.storage_location,
     }
 }

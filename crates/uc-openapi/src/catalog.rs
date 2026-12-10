@@ -467,6 +467,10 @@ pub struct FunctionInfo {
     pub function_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_language: Option<String>,
+    /// Where the function's content is kept: managed, derived from the
+    /// storage root. Refused on create.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_location: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

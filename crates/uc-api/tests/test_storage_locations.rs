@@ -442,6 +442,95 @@ async fn a_model_location_is_never_chosen_by_the_caller() {
     );
 }
 
+/// `name` in `catalog.s`, as MEMBER on `c` and ADMIN elsewhere, with `extra`
+/// merged into its `function_info`.
+async fn create_function(
+    rbac: &RbacApp,
+    catalog: &str,
+    name: &str,
+    extra: Value,
+) -> (StatusCode, Value) {
+    let mut info = json!({
+        "name": name, "catalog_name": catalog, "schema_name": "s",
+        "data_type": "INT", "full_data_type": "INT",
+        "routine_body": "SQL", "routine_definition": "1",
+        "parameter_style": "S", "is_deterministic": true,
+        "sql_data_access": "NO_SQL", "is_null_call": false,
+        "security_type": "DEFINER", "specific_name": name,
+        "input_params": {"parameters": []}
+    });
+    if let (Some(i), Some(e)) = (info.as_object_mut(), extra.as_object()) {
+        i.extend(e.clone());
+    }
+    let sub = if catalog == "c" { MEMBER } else { ADMIN };
+    rbac.call(
+        sub,
+        "POST",
+        &format!("{UC}/functions"),
+        Some(json!({ "function_info": info })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_function_location_is_managed_and_never_chosen_by_the_caller() {
+    let rbac = setup().await;
+    let (s, b) = create_function(
+        &rbac,
+        "c",
+        "f",
+        json!({"storage_location": "s3://bkt/other-org/f"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+
+    let (s, b) = create_function(&rbac, "c", "f", json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let sid = schema::get_by_full_name(&rbac.pool, "c", "s")
+        .await
+        .unwrap()
+        .id;
+    let fid = b["function_id"].as_str().unwrap();
+    let want = format!("s3://bkt/c/schemas/{sid}/functions/{fid}");
+    assert_eq!(b["storage_location"], want.as_str(), "{b}");
+    let (_, got) = rbac
+        .call(MEMBER, "GET", &format!("{UC}/functions/c.s.f"), None)
+        .await;
+    assert_eq!(got["storage_location"], want.as_str(), "{got}");
+    let (_, listed) = rbac
+        .call(
+            MEMBER,
+            "GET",
+            &format!("{UC}/functions?catalog_name=c&schema_name=s"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        listed["functions"][0]["storage_location"],
+        want.as_str(),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn a_function_without_a_storage_root_has_no_location() {
+    let rbac = setup().await;
+    for path in ["catalogs", "schemas"] {
+        let body = if path == "catalogs" {
+            json!({"name": "bare"})
+        } else {
+            json!({"name": "s", "catalog_name": "bare"})
+        };
+        let (s, b) = rbac
+            .call(ADMIN, "POST", &format!("{UC}/{path}"), Some(body))
+            .await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+    }
+    let (s, b) = create_function(&rbac, "bare", "f", json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.get("storage_location").is_none(), "{b}");
+}
+
 #[tokio::test]
 async fn dot_segments_and_empty_segments_are_refused() {
     let rbac = setup().await;

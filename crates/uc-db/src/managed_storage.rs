@@ -72,6 +72,16 @@ pub fn managed_volume_location(storage_root: &str, schema_id: Uuid, volume_id: U
     )
 }
 
+/// Derive the storage location for a function.
+pub fn managed_function_location(storage_root: &str, schema_id: Uuid, function_id: Uuid) -> String {
+    format!(
+        "{}/schemas/{}/functions/{}",
+        storage_root.trim_end_matches('/'),
+        schema_id,
+        function_id
+    )
+}
+
 /// Derive the storage location for a registered model.
 pub fn managed_model_location(storage_root: &str, schema_id: Uuid, model_id: Uuid) -> String {
     format!(

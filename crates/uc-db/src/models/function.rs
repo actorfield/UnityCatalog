@@ -23,6 +23,10 @@ pub struct FunctionRow {
     pub sql_data_access: Option<String>,
     pub security_type: Option<String>,
     pub specific_name: Option<String>,
+    /// Managed, from the schema's or catalog's storage root; `None` when
+    /// neither has one, and for functions created before this field.
+    #[serde(default)]
+    pub storage_location: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
