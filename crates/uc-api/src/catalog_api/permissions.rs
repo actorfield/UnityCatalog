@@ -1,4 +1,7 @@
-use crate::{catalog_api::helpers::get_user, state::AppState};
+use crate::{
+    catalog_api::helpers::{get_user, principal_name, resolve_grantee, resolve_principal, Grantee},
+    state::AppState,
+};
 use axum::{
     extract::{Path, Query, State},
     Extension, Json,
@@ -11,27 +14,41 @@ use uc_openapi::catalog::{PermissionsList, PrivilegeAssignment, UpdatePermission
 use uc_types::Privilege;
 use uuid::Uuid;
 
-/// Convert a list of (principal_uuid, privileges) pairs into PrivilegeAssignment responses
-/// by resolving UUIDs back to email strings. Falls back to UUID string if user not found.
+fn assignment(principal: String, privs: &[Privilege]) -> PrivilegeAssignment {
+    PrivilegeAssignment {
+        principal,
+        privileges: privs
+            .iter()
+            .map(|p| p.as_casbin_str().to_string())
+            .collect(),
+    }
+}
+
+/// Grants as responses, each principal named by [`principal_name`]; the
+/// user's id when the row is gone.
 async fn grants_to_assignments(
     pool: &uc_db::AnyPool,
     grants: Vec<(Uuid, Vec<Privilege>)>,
 ) -> Result<Vec<PrivilegeAssignment>, UcError> {
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(grants.len());
     for (principal_id, privs) in grants {
-        let email = match user::get_by_id(pool, principal_id).await {
-            Ok(u) => u.email.unwrap_or(u.name),
+        let name = match user::get_by_id(pool, principal_id).await {
+            Ok(u) => principal_name(&u),
             Err(_) => principal_id.to_string(),
         };
-        result.push(PrivilegeAssignment {
-            principal: email,
-            privileges: privs
-                .iter()
-                .map(|p| p.as_casbin_str().to_string())
-                .collect(),
-        });
+        result.push(assignment(name, &privs));
     }
     Ok(result)
+}
+
+fn parse_privileges(names: &[String]) -> Result<Vec<Privilege>, UcError> {
+    names
+        .iter()
+        .map(|p| {
+            Privilege::from_casbin_str(p)
+                .ok_or_else(|| UcError::invalid_argument(format!("Unknown privilege: '{p}'")))
+        })
+        .collect()
 }
 
 #[derive(serde::Deserialize)]
@@ -106,9 +123,11 @@ pub async fn get(
     let resource_id = resolve_resource_id(&state, &securable_type, &full_name).await?;
 
     let privilege_assignments: Vec<PrivilegeAssignment> =
-        if let Some(ref principal_email) = params.principal {
-            match user::get_by_email(&state.pool, principal_email).await? {
-                Some(user) => {
+        if let Some(ref principal) = params.principal {
+            // By email or external_id, as a grant names them; an unknown
+            // principal holds nothing.
+            match resolve_principal(&state, principal).await {
+                Ok(user) => {
                     let privs = state
                         .authorizer
                         .list_privileges(user.id, resource_id)
@@ -116,16 +135,11 @@ pub async fn get(
                     if privs.is_empty() {
                         vec![]
                     } else {
-                        vec![PrivilegeAssignment {
-                            principal: principal_email.clone(),
-                            privileges: privs
-                                .iter()
-                                .map(|p| p.as_casbin_str().to_string())
-                                .collect(),
-                        }]
+                        vec![assignment(principal_name(&user), &privs)]
                     }
                 }
-                None => vec![],
+                Err(e) if e.code == uc_errors::ErrorCode::NotFound => vec![],
+                Err(e) => return Err(e),
             }
         } else {
             let grants = state
@@ -192,33 +206,29 @@ pub async fn update(
         }
     }
 
+    // Check every change before writing any, so a bad privilege or an
+    // unknown email later in the request leaves the grants untouched.
+    let mut plan = Vec::with_capacity(req.changes.len());
     for change in &req.changes {
-        // Resolve principal to a user UUID. Human principals are addressed by
-        // email; OIDC principals (e.g. k8s service accounts granted via
-        // --operator-external-id) have `email: None` and are keyed by their
-        // external_id sub, so email lookup can never match them (see
-        // find_or_create_by_external_id's doc). Fall back to external_id, and
-        // auto-provision it when absent so grants can target a principal that
-        // hasn't authenticated yet (mirrors get_user's email-then-external_id
-        // resolution).
-        let user = match user::get_by_email(&state.pool, &change.principal).await? {
-            Some(u) => u,
-            None => match user::get_by_external_id(&state.pool, &change.principal).await? {
-                Some(u) => u,
-                None => user::find_or_create_by_external_id(&state.pool, &change.principal).await?,
-            },
+        if change.principal.trim().is_empty() {
+            return Err(UcError::invalid_argument("A principal must be named"));
+        }
+        let add = parse_privileges(&change.add)?;
+        let remove = parse_privileges(&change.remove)?;
+        let grantee = resolve_grantee(&state, &change.principal).await?;
+        plan.push((change, grantee, add, remove));
+    }
+    for (change, grantee, add, remove) in plan {
+        let user = match grantee {
+            Grantee::Existing(u) => u,
+            Grantee::ToCreate => {
+                user::find_or_create_by_external_id(&state.pool, &change.principal).await?
+            }
         };
-
-        for priv_str in &change.add {
-            let p = Privilege::from_casbin_str(priv_str).ok_or_else(|| {
-                UcError::invalid_argument(format!("Unknown privilege: '{}'", priv_str))
-            })?;
+        for p in add {
             state.authorizer.grant(user.id, resource_id, p).await?;
         }
-        for priv_str in &change.remove {
-            let p = Privilege::from_casbin_str(priv_str).ok_or_else(|| {
-                UcError::invalid_argument(format!("Unknown privilege: '{}'", priv_str))
-            })?;
+        for p in remove {
             state.authorizer.revoke(user.id, resource_id, p).await?;
         }
     }

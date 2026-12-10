@@ -49,7 +49,7 @@ pub async fn create(
         name: req.name.clone(),
         staging_location: staging_location.clone(),
         created_at: now,
-        created_by: auth_sub(&state, &claims).map(String::from),
+        created_by: auth_principal(&state, &claims),
         accessed_at: now,
         stage_committed: false,
         stage_committed_at: None,

@@ -68,9 +68,9 @@ pub async fn create(
         name: fi.name.clone(),
         comment: fi.comment.clone(),
         // The creator is granted OWNER below; record it so get/list show it.
-        owner: auth_sub(&state, &claims).map(String::from),
+        owner: auth_principal(&state, &claims),
         created_at: Some(now),
-        created_by: auth_sub(&state, &claims).map(String::from),
+        created_by: auth_principal(&state, &claims),
         updated_at: None,
         updated_by: None,
         data_type: fi
@@ -135,13 +135,8 @@ pub async fn create(
     let props = property::get_for_entity(&state.pool, id, "function")
         .await
         .ok();
-    Ok(Json(to_function_info(
-        created,
-        &fi.catalog_name,
-        &fi.schema_name,
-        input,
-        props,
-    )))
+    let info = to_function_info(created, &fi.catalog_name, &fi.schema_name, input, props);
+    Ok(Json(named(&state, info).await?))
 }
 
 pub async fn list(
@@ -179,11 +174,14 @@ pub async fn list(
     } else {
         rows.iter().map(|r| r.id).collect()
     };
-    let functions = rows
+    let mut functions: Vec<_> = rows
         .into_iter()
         .filter(|r| visible_ids.contains(&r.id))
         .map(|r| to_function_info(r, &params.catalog_name, &params.schema_name, vec![], None))
         .collect();
+    for f in &mut functions {
+        name_principals(&state, f).await?;
+    }
     Ok(Json(ListFunctionsResponse {
         functions,
         next_page_token: next_token,
@@ -239,9 +237,9 @@ pub async fn update(
         &state.pool,
         existing.id,
         req.comment.as_deref(),
-        transfer.as_ref().map(|t| t.name.as_str()),
+        transfer.as_ref().map(|t| t.stored_owner.as_str()),
         now_ms(),
-        auth_sub(&state, &claims),
+        auth_principal(&state, &claims).as_deref(),
     )
     .await?;
     if let Some(ref props) = req.properties {
@@ -287,7 +285,9 @@ async fn function_info(
     let props = property::get_for_entity(&state.pool, row.id, "function")
         .await
         .ok();
-    Ok(Json(to_function_info(row, cat, sch, input, props)))
+    Ok(Json(
+        named(state, to_function_info(row, cat, sch, input, props)).await?,
+    ))
 }
 
 fn parse_col_type_name(s: &str) -> Option<ColumnTypeName> {

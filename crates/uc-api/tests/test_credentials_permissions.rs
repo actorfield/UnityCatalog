@@ -241,7 +241,7 @@ async fn permissions_patch_unknown_privilege_returns_400() {
     post(
         &app,
         &format!("{CTRL}/scim2/Users"),
-        json!({"userName":"perm_user@x.com","active":true}),
+        json!({"userName":"perm_user@x.com","externalId":"perm-user-sub","active":true}),
     )
     .await;
     let (s, body) = patch(

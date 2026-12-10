@@ -128,8 +128,18 @@ pub async fn remove_authorizations(state: &AppState, resource: Uuid) -> Result<(
     state.authorizer.remove_hierarchy_children(resource).await
 }
 
-/// Resolve a principal named in a request (an email, or an OIDC subject for
-/// principals that have none) to an existing user.
+/// How a user is named in every response: their email, else their
+/// `external_id` (the OIDC `sub`), else their name.
+pub fn principal_name(u: &uc_db::models::user::UserRow) -> String {
+    u.email
+        .clone()
+        .or_else(|| u.external_id.clone())
+        .unwrap_or_else(|| u.name.clone())
+}
+
+/// Resolve a principal named in a request to an existing user: by email,
+/// then by `external_id`. The one lookup `PATCH /permissions`,
+/// `GET /permissions?principal=` and owner transfer share.
 pub async fn resolve_principal(
     state: &AppState,
     name: &str,
@@ -142,11 +152,37 @@ pub async fn resolve_principal(
         .ok_or_else(|| UcError::not_found("User", name))
 }
 
+/// Who a grant is for.
+pub enum Grantee {
+    Existing(uc_db::models::user::UserRow),
+    /// No user has this name yet. It isn't an email, so it is a principal
+    /// not yet logged in, such as a service account: created by its
+    /// `external_id` when the grant is written.
+    ToCreate,
+}
+
+/// [`resolve_principal`], for a grant. An unknown email (contains `@`) is
+/// refused with 404, so a typo fails instead of granting to nobody; any
+/// other unknown name is [`Grantee::ToCreate`]. Nothing is written, so a
+/// caller can check every principal in a request before writing any.
+/// Limit: an issuer whose subjects contain `@` can't be granted before its
+/// first login.
+pub async fn resolve_grantee(state: &AppState, name: &str) -> Result<Grantee, UcError> {
+    match resolve_principal(state, name).await {
+        Ok(u) => Ok(Grantee::Existing(u)),
+        Err(e) if e.code == uc_errors::ErrorCode::NotFound && !name.contains('@') => {
+            Ok(Grantee::ToCreate)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// A checked ownership transfer, applied with [`OwnerTransfer::apply`] once
 /// the object's row is updated, so a failed update leaves the grants alone.
 pub struct OwnerTransfer {
-    /// The name to store in the object's `owner` field.
-    pub name: String,
+    /// What the object's `owner` field stores: the new owner's id (with auth
+    /// off, the name the request gave).
+    pub stored_owner: String,
     /// The new owner's user id; `None` when auth is disabled.
     target: Option<Uuid>,
 }
@@ -184,7 +220,7 @@ pub async fn check_owner_transfer(
     }
     if !state.auth_enabled {
         return Ok(Some(OwnerTransfer {
-            name: new_owner.to_string(),
+            stored_owner: new_owner.to_string(),
             target: None,
         }));
     }
@@ -212,7 +248,7 @@ pub async fn check_owner_transfer(
         ));
     }
     Ok(Some(OwnerTransfer {
-        name: new_owner.to_string(),
+        stored_owner: target.id.to_string(),
         target: Some(target.id),
     }))
 }
@@ -285,12 +321,102 @@ pub async fn require_metastore_admin(state: &AppState, claims: &UcClaims) -> Res
     Err(UcError::permission_denied("metastore admin required"))
 }
 
-pub fn auth_sub<'a>(state: &AppState, claims: &'a UcClaims) -> Option<&'a str> {
-    if state.auth_enabled {
-        Some(claims.sub.as_str())
-    } else {
-        None
+/// What a securable's `owner`, `created_by` and `updated_by` store for the
+/// caller: their user id, which [`name_principals`] renders on the way out,
+/// so a user who gains an email shows it everywhere at once. `None` with
+/// auth off.
+pub fn auth_principal(state: &AppState, claims: &UcClaims) -> Option<String> {
+    if !state.auth_enabled {
+        return None;
     }
+    let id = match claims.user_id {
+        Some(id) => id.to_string(),
+        // A token the middleware resolved to no user row: keep its subject.
+        None => claims.sub.clone(),
+    };
+    Some(id)
+}
+
+/// The fields of a response that name a principal.
+pub struct PrincipalFields<'a> {
+    /// `None` for a response with no owner (a model version).
+    pub owner: Option<&'a mut Option<String>>,
+    pub created_by: &'a mut Option<String>,
+    pub updated_by: &'a mut Option<String>,
+}
+
+/// A response that names principals.
+pub trait NamesPrincipals {
+    fn principal_fields(&mut self) -> PrincipalFields<'_>;
+}
+
+macro_rules! names_principals {
+    ($($t:ty),* $(,)?) => {$(
+        impl NamesPrincipals for $t {
+            fn principal_fields(&mut self) -> PrincipalFields<'_> {
+                PrincipalFields {
+                    owner: Some(&mut self.owner),
+                    created_by: &mut self.created_by,
+                    updated_by: &mut self.updated_by,
+                }
+            }
+        }
+    )*};
+}
+
+names_principals!(
+    uc_openapi::catalog::CatalogInfo,
+    uc_openapi::catalog::SchemaInfo,
+    uc_openapi::catalog::TableInfo,
+    uc_openapi::catalog::VolumeInfo,
+    uc_openapi::catalog::FunctionInfo,
+    uc_openapi::catalog::RegisteredModelInfo,
+    uc_openapi::catalog::CredentialInfo,
+    uc_openapi::catalog::ExternalLocationInfo,
+);
+
+impl NamesPrincipals for uc_openapi::catalog::ModelVersionInfo {
+    fn principal_fields(&mut self) -> PrincipalFields<'_> {
+        PrincipalFields {
+            owner: None,
+            created_by: &mut self.created_by,
+            updated_by: &mut self.updated_by,
+        }
+    }
+}
+
+/// Name the principals `info` stores by id with [`principal_name`]. A value
+/// that is no user id (written before ids were stored) or names a deleted
+/// user is shown as stored.
+pub async fn name_principals<T: NamesPrincipals>(
+    state: &AppState,
+    info: &mut T,
+) -> Result<(), UcError> {
+    let fields = info.principal_fields();
+    for field in [
+        fields.owner,
+        Some(fields.created_by),
+        Some(fields.updated_by),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let Some(id) = field.as_deref().and_then(|v| Uuid::parse_str(v).ok()) else {
+            continue;
+        };
+        match user::get_by_id(&state.pool, id).await {
+            Ok(u) => *field = Some(principal_name(&u)),
+            Err(e) if e.code == uc_errors::ErrorCode::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// [`name_principals`] on the response, then the response.
+pub async fn named<T: NamesPrincipals>(state: &AppState, mut info: T) -> Result<T, UcError> {
+    name_principals(state, &mut info).await?;
+    Ok(info)
 }
 
 pub fn now_ms() -> i64 {

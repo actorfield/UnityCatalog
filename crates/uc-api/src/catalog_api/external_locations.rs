@@ -58,7 +58,7 @@ pub async fn create(
         owner: None,
         credential_id: cred.id,
         created_at: Some(now_ms()),
-        created_by: auth_sub(&state, &claims).map(String::from),
+        created_by: auth_principal(&state, &claims),
         updated_at: None,
         updated_by: None,
     };
@@ -71,7 +71,9 @@ pub async fn create(
                 .await?;
         }
     }
-    Ok(Json(to_ext_loc_info(created, &req.credential_name)))
+    Ok(Json(
+        named(&state, to_ext_loc_info(created, &req.credential_name)).await?,
+    ))
 }
 
 pub async fn list(
@@ -93,7 +95,7 @@ pub async fn list(
             .await
             .map(|c| c.name)
             .unwrap_or_default();
-        external_locations.push(to_ext_loc_info(r, &cred_name));
+        external_locations.push(named(&state, to_ext_loc_info(r, &cred_name)).await?);
     }
     Ok(Json(ListExternalLocationsResponse {
         external_locations,
@@ -107,7 +109,7 @@ pub async fn get(
 ) -> Result<Json<ExternalLocationInfo>, UcError> {
     let row = external_location::get_by_name(&state.pool, &name).await?;
     let cred = credential::get_by_id(&state.pool, row.credential_id).await?;
-    Ok(Json(to_ext_loc_info(row, &cred.name)))
+    Ok(Json(named(&state, to_ext_loc_info(row, &cred.name)).await?))
 }
 
 pub async fn update(
@@ -142,22 +144,35 @@ pub async fn update(
     } else {
         None
     };
+    let transfer = check_owner_transfer(
+        &state,
+        &claims,
+        existing.id,
+        req.owner.as_deref(),
+        TransferTo::Anyone,
+    )
+    .await?;
     external_location::update(
         &state.pool,
         existing.id,
         req.new_name.as_deref(),
         req.url.as_deref(),
         req.comment.as_deref(),
-        req.owner.as_deref(),
+        transfer.as_ref().map(|t| t.stored_owner.as_str()),
         new_cred_id,
         now,
-        auth_sub(&state, &claims),
+        auth_principal(&state, &claims).as_deref(),
     )
     .await?;
+    if let Some(t) = &transfer {
+        t.apply(&state, existing.id).await?;
+    }
     let updated = external_location::get_by_name(&state.pool, effective_name).await?;
     // Get credential name for response
     let cred = credential::get_by_id(&state.pool, updated.credential_id).await?;
-    Ok(Json(to_ext_loc_info(updated, &cred.name)))
+    Ok(Json(
+        named(&state, to_ext_loc_info(updated, &cred.name)).await?,
+    ))
 }
 
 pub async fn delete(

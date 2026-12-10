@@ -23,11 +23,12 @@ async fn scim2_user_create_list_get_delete() {
     let (s, user) = post(
         &app,
         &format!("{CTRL}/scim2/Users"),
-        json!({"userName":"alice@test.com","active":true}),
+        json!({"userName":"alice@test.com","externalId":"alice-sub","active":true}),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(user["userName"], "alice@test.com");
+    assert_eq!(user["externalId"], "alice-sub");
     assert_eq!(user["active"], true);
     let uid = user["id"].as_str().unwrap().to_string();
 

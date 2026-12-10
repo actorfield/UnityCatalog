@@ -9,6 +9,7 @@ pub mod function;
 pub mod location;
 pub mod metastore;
 pub mod model;
+pub mod principals;
 pub mod property;
 pub mod schema;
 pub mod staging;

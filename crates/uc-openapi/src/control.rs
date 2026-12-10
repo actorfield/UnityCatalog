@@ -62,7 +62,11 @@ pub struct UserResource {
     pub id: Option<String>,
     #[serde(rename = "userName")]
     pub user_name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "displayName",
+        alias = "display_name",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub display_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub emails: Option<Vec<ScimEmail>>,
@@ -70,7 +74,13 @@ pub struct UserResource {
     pub name: Option<ScimName>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// SCIM spells it `externalId`; `external_id` was read here before, and
+    /// SCIM clients' `externalId` silently dropped.
+    #[serde(
+        rename = "externalId",
+        alias = "external_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub external_id: Option<String>,
 }
 
