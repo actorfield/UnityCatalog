@@ -878,6 +878,11 @@ pub struct CreateStagingTable {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StagingTableInfo {
+    /// The staging table's id, as the spec names it; clients (the Spark
+    /// connector among them) require it.
+    pub id: Uuid,
+    pub name: String,
+    /// The same id. Kept for callers that read the old field.
     pub table_id: Uuid,
     pub staging_location: String,
     pub schema_name: String,

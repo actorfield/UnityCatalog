@@ -215,3 +215,46 @@ async fn staging_commit_twice_returns_error() {
     let (s, _) = post(&app, &format!("{UC}/tables"), commit).await;
     assert!(s == StatusCode::CONFLICT || s == StatusCode::BAD_REQUEST);
 }
+
+/// Spark's managed-table flow: stage, then create at the staging location,
+/// which it sends back as `file:/x`.
+#[tokio::test]
+async fn managed_table_from_staging_location_as_spark_sends_it() {
+    let (app, _) = build_test_app().await;
+    post(
+        &app,
+        &format!("{UC}/catalogs"),
+        json!({"name": "m", "storage_root": "file:///tmp/uc-staging/"}),
+    )
+    .await;
+    post(
+        &app,
+        &format!("{UC}/schemas"),
+        json!({"name": "s", "catalog_name": "m"}),
+    )
+    .await;
+
+    let (s, staged) = post(
+        &app,
+        &format!("{UC}/staging-tables"),
+        json!({"name": "t", "catalog_name": "m", "schema_name": "s"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{staged}");
+    assert_eq!(staged["name"], "t");
+    assert_eq!(staged["id"], staged["table_id"], "{staged}");
+    let location = staged["staging_location"].as_str().unwrap();
+    assert!(location.starts_with("file:///"), "{location}");
+
+    let (s, t) = post(
+        &app,
+        &format!("{UC}/tables"),
+        json!({"name": "t", "catalog_name": "m", "schema_name": "s", "table_type": "MANAGED",
+               "data_source_format": "DELTA", "columns": [],
+               "storage_location": location.replacen("file:///", "file:/", 1)}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    assert_eq!(t["table_id"], staged["id"]);
+    assert_eq!(t["storage_location"], location);
+}

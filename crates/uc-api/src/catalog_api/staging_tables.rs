@@ -70,6 +70,8 @@ pub async fn create(
     }
 
     Ok(Json(StagingTableInfo {
+        id,
+        name: req.name,
         table_id: id,
         staging_location,
         schema_name: req.schema_name,
