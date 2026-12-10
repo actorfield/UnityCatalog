@@ -131,6 +131,78 @@ async fn a_grant_to_the_group_reaches_members_and_stops_on_removal() {
 }
 
 #[tokio::test]
+async fn the_permissions_api_grants_to_a_group_by_name() {
+    let (app, ann, bob, _id) = setup().await;
+    let catalog = ok(
+        &app,
+        ADMIN,
+        "POST",
+        &format!("{UC}/catalogs"),
+        Some(json!({"name": "c"})),
+    )
+    .await;
+    let catalog: Uuid = catalog["id"].as_str().unwrap().parse().unwrap();
+    let perms = format!("{UC}/permissions/catalog/c");
+    let change = |add: &[&str], remove: &[&str]| json!({"changes": [{"principal": "team", "add": add, "remove": remove}]});
+
+    let b = ok(
+        &app,
+        ADMIN,
+        "PATCH",
+        &perms,
+        Some(change(&["USE_CATALOG"], &[])),
+    )
+    .await;
+    assert!(
+        b["privilege_assignments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["principal"] == "team"),
+        "listed by the group's name: {b}"
+    );
+    assert!(app
+        .authorizer
+        .authorize(ann, catalog, Privilege::UseCatalog)
+        .await
+        .unwrap());
+    assert!(!app
+        .authorizer
+        .authorize(bob, catalog, Privilege::UseCatalog)
+        .await
+        .unwrap());
+    let b = ok(&app, ADMIN, "GET", &format!("{perms}?principal=team"), None).await;
+    assert_eq!(
+        b["privilege_assignments"],
+        json!([{"principal": "team", "privileges": ["USE_CATALOG"]}])
+    );
+
+    ok(
+        &app,
+        ADMIN,
+        "PATCH",
+        &perms,
+        Some(change(&[], &["USE_CATALOG"])),
+    )
+    .await;
+    assert!(!app
+        .authorizer
+        .authorize(ann, catalog, Privilege::UseCatalog)
+        .await
+        .unwrap());
+
+    let (s, b) = app
+        .call(
+            ADMIN,
+            "PATCH",
+            &format!("{UC}/catalogs/c"),
+            Some(json!({"owner": "team"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "only a user owns an object: {b}");
+}
+
+#[tokio::test]
 async fn only_the_owner_or_an_admin_changes_a_group() {
     let (app, _ann, bob, id) = setup().await;
     let add_bob = json!([{"op": "add", "path": "members", "value": [{"value": bob.to_string()}]}]);

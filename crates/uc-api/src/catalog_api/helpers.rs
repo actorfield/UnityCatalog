@@ -1,6 +1,6 @@
 use crate::state::AppState;
 use uc_auth::UcClaims;
-use uc_db::repos::user;
+use uc_db::repos::{group, user};
 use uc_errors::UcError;
 use uc_types::Privilege;
 use uuid::Uuid;
@@ -137,10 +137,9 @@ pub fn principal_name(u: &uc_db::models::user::UserRow) -> String {
         .unwrap_or_else(|| u.name.clone())
 }
 
-/// Resolve a principal named in a request to an existing user: by email,
-/// then by `external_id`. The one lookup `PATCH /permissions`,
-/// `GET /permissions?principal=` and owner transfer share.
-pub async fn resolve_principal(
+/// Resolve a user named in a request: by email, then by `external_id`.
+/// Owner transfer uses it alone, since only a user owns an object.
+pub async fn resolve_user(
     state: &AppState,
     name: &str,
 ) -> Result<uc_db::models::user::UserRow, UcError> {
@@ -152,9 +151,63 @@ pub async fn resolve_principal(
         .ok_or_else(|| UcError::not_found("User", name))
 }
 
+/// Who a grant names: a user, or a group whose members it authorizes.
+pub enum Principal {
+    User(uc_db::models::user::UserRow),
+    Group(uc_db::models::group::GroupRow),
+}
+
+impl Principal {
+    pub fn id(&self) -> Uuid {
+        match self {
+            Principal::User(u) => u.id,
+            Principal::Group(g) => g.id,
+        }
+    }
+
+    /// As every response names it: [`principal_name`] for a user, the
+    /// group's name for a group.
+    pub fn name(&self) -> String {
+        match self {
+            Principal::User(u) => principal_name(u),
+            Principal::Group(g) => g.name.clone(),
+        }
+    }
+}
+
+/// Resolve a principal named in a request: a user by [`resolve_user`], else
+/// a group by name. Users win, as a group can't take a user's name but a
+/// user may log in with a group's. The one lookup `PATCH /permissions` and
+/// `GET /permissions?principal=` share.
+pub async fn resolve_principal(state: &AppState, name: &str) -> Result<Principal, UcError> {
+    match resolve_user(state, name).await {
+        Ok(u) => Ok(Principal::User(u)),
+        Err(e) if e.code == uc_errors::ErrorCode::NotFound => group::get_by_name(&state.pool, name)
+            .await?
+            .map(Principal::Group)
+            .ok_or_else(|| UcError::not_found("Principal", name)),
+        Err(e) => Err(e),
+    }
+}
+
+/// A grant's principal by id, as responses name it; `None` when neither a
+/// user nor a group has the id.
+pub async fn principal_by_id(state: &AppState, id: Uuid) -> Result<Option<Principal>, UcError> {
+    match user::get_by_id(&state.pool, id).await {
+        Ok(u) => return Ok(Some(Principal::User(u))),
+        Err(e) if e.code == uc_errors::ErrorCode::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    match group::get_by_id(&state.pool, id).await {
+        Ok(g) => Ok(Some(Principal::Group(g))),
+        Err(e) if e.code == uc_errors::ErrorCode::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Who a grant is for.
 pub enum Grantee {
-    Existing(uc_db::models::user::UserRow),
+    Existing(Principal),
     /// No user has this name yet. It isn't an email, so it is a principal
     /// not yet logged in, such as a service account: created by its
     /// `external_id` when the grant is written.
@@ -241,7 +294,7 @@ pub async fn check_owner_transfer(
     }
     // Only after the check, so a caller who may not transfer can't learn
     // which users exist.
-    let target = resolve_principal(state, new_owner).await?;
+    let target = resolve_user(state, new_owner).await?;
     if rule == TransferTo::SelfUnlessAdmin && target.id != caller.id && !is_admin {
         return Err(UcError::permission_denied(
             "Only a metastore admin can transfer ownership to another user.",

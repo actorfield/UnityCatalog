@@ -1,5 +1,7 @@
 use crate::{
-    catalog_api::helpers::{get_user, principal_name, resolve_grantee, resolve_principal, Grantee},
+    catalog_api::helpers::{
+        get_user, principal_by_id, resolve_grantee, resolve_principal, Grantee,
+    },
     state::AppState,
 };
 use axum::{
@@ -24,17 +26,17 @@ fn assignment(principal: String, privs: &[Privilege]) -> PrivilegeAssignment {
     }
 }
 
-/// Grants as responses, each principal named by [`principal_name`]; the
-/// user's id when the row is gone.
+/// Grants as responses, each principal by name; by id when neither a user
+/// nor a group has it.
 async fn grants_to_assignments(
-    pool: &uc_db::AnyPool,
+    state: &AppState,
     grants: Vec<(Uuid, Vec<Privilege>)>,
 ) -> Result<Vec<PrivilegeAssignment>, UcError> {
     let mut result = Vec::with_capacity(grants.len());
     for (principal_id, privs) in grants {
-        let name = match user::get_by_id(pool, principal_id).await {
-            Ok(u) => principal_name(&u),
-            Err(_) => principal_id.to_string(),
+        let name = match principal_by_id(state, principal_id).await? {
+            Some(p) => p.name(),
+            None => principal_id.to_string(),
         };
         result.push(assignment(name, &privs));
     }
@@ -135,18 +137,17 @@ pub async fn get(
 
     let privilege_assignments: Vec<PrivilegeAssignment> =
         if let Some(ref principal) = params.principal {
-            // By email or external_id, as a grant names them; an unknown
-            // principal holds nothing.
+            // Named as a grant names them; an unknown principal holds nothing.
             match resolve_principal(&state, principal).await {
-                Ok(user) => {
+                Ok(p) => {
                     let privs = state
                         .authorizer
-                        .list_privileges(user.id, resource_id)
+                        .list_privileges(p.id(), resource_id)
                         .await?;
                     if privs.is_empty() {
                         vec![]
                     } else {
-                        vec![assignment(principal_name(&user), &privs)]
+                        vec![assignment(p.name(), &privs)]
                     }
                 }
                 Err(e) if e.code == uc_errors::ErrorCode::NotFound => vec![],
@@ -157,7 +158,7 @@ pub async fn get(
                 .authorizer
                 .list_grants_on_resource(resource_id)
                 .await?;
-            grants_to_assignments(&state.pool, grants).await?
+            grants_to_assignments(&state, grants).await?
         };
 
     Ok(Json(PermissionsList {
@@ -231,17 +232,19 @@ pub async fn update(
         plan.push((change, grantee, add, remove));
     }
     for (change, grantee, add, remove) in plan {
-        let user = match grantee {
-            Grantee::Existing(u) => u,
+        let principal = match grantee {
+            Grantee::Existing(p) => p.id(),
             Grantee::ToCreate => {
-                user::find_or_create_by_external_id(&state.pool, &change.principal).await?
+                user::find_or_create_by_external_id(&state.pool, &change.principal)
+                    .await?
+                    .id
             }
         };
         for p in add {
-            state.authorizer.grant(user.id, resource_id, p).await?;
+            state.authorizer.grant(principal, resource_id, p).await?;
         }
         for p in remove {
-            state.authorizer.revoke(user.id, resource_id, p).await?;
+            state.authorizer.revoke(principal, resource_id, p).await?;
         }
     }
 
@@ -250,7 +253,7 @@ pub async fn update(
         .authorizer
         .list_grants_on_resource(resource_id)
         .await?;
-    let privilege_assignments = grants_to_assignments(&state.pool, grants).await?;
+    let privilege_assignments = grants_to_assignments(&state, grants).await?;
 
     Ok(Json(PermissionsList {
         securable_type: Some(securable_type.to_uppercase()),
