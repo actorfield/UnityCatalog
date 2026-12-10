@@ -184,6 +184,11 @@ const ROUTES: &[Route] = &[
     ),
     r(
         "POST",
+        "/api/2.1/unity-catalog/temporary-function-credentials",
+        Denied,
+    ),
+    r(
+        "POST",
         "/api/2.1/unity-catalog/temporary-path-credentials",
         Denied,
     ),
@@ -381,7 +386,7 @@ async fn setup(rbac: &RbacApp) -> Value {
         ),
     )
     .await;
-    admin(
+    let function = admin(
         rbac,
         "POST",
         format!("{UC}/functions"),
@@ -421,7 +426,8 @@ async fn setup(rbac: &RbacApp) -> Value {
         json!({"userName": "someone@x.test", "emails": [{"value": "someone@x.test", "primary": true}]}),
     )
     .await;
-    json!({"table_id": table["table_id"], "volume_id": volume["volume_id"], "user_id": user["id"]})
+    json!({"table_id": table["table_id"], "volume_id": volume["volume_id"],
+           "function_id": function["function_id"], "user_id": user["id"]})
 }
 
 /// A path for `template` naming the admin's objects, and a body valid enough
@@ -481,6 +487,9 @@ fn request(template: &str, method: &str, ids: &Value) -> (String, Option<Value>)
         (_, "/temporary-model-version-credentials") => json!({"catalog_name": SECRET,
             "schema_name": SECRET, "model_name": SECRET, "version": 1,
             "operation": "READ_WRITE_MODEL_VERSION"}),
+        (_, "/temporary-function-credentials") => {
+            json!({"function_id": ids["function_id"], "operation": "READ"})
+        }
         (_, "/temporary-path-credentials") => json!({"url": "s3://bkt/c/t", "operation": "READ"}),
         (_, "/staging-tables") => {
             json!({"name": "new", "catalog_name": SECRET, "schema_name": SECRET})

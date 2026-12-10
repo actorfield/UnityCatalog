@@ -442,6 +442,95 @@ async fn a_model_location_is_never_chosen_by_the_caller() {
     );
 }
 
+/// `name` in `catalog.s`, as MEMBER on `c` and ADMIN elsewhere, with `extra`
+/// merged into its `function_info`.
+async fn create_function(
+    rbac: &RbacApp,
+    catalog: &str,
+    name: &str,
+    extra: Value,
+) -> (StatusCode, Value) {
+    let mut info = json!({
+        "name": name, "catalog_name": catalog, "schema_name": "s",
+        "data_type": "INT", "full_data_type": "INT",
+        "routine_body": "SQL", "routine_definition": "1",
+        "parameter_style": "S", "is_deterministic": true,
+        "sql_data_access": "NO_SQL", "is_null_call": false,
+        "security_type": "DEFINER", "specific_name": name,
+        "input_params": {"parameters": []}
+    });
+    if let (Some(i), Some(e)) = (info.as_object_mut(), extra.as_object()) {
+        i.extend(e.clone());
+    }
+    let sub = if catalog == "c" { MEMBER } else { ADMIN };
+    rbac.call(
+        sub,
+        "POST",
+        &format!("{UC}/functions"),
+        Some(json!({ "function_info": info })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_function_location_is_managed_and_never_chosen_by_the_caller() {
+    let rbac = setup().await;
+    let (s, b) = create_function(
+        &rbac,
+        "c",
+        "f",
+        json!({"storage_location": "s3://bkt/other-org/f"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+
+    let (s, b) = create_function(&rbac, "c", "f", json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let sid = schema::get_by_full_name(&rbac.pool, "c", "s")
+        .await
+        .unwrap()
+        .id;
+    let fid = b["function_id"].as_str().unwrap();
+    let want = format!("s3://bkt/c/schemas/{sid}/functions/{fid}");
+    assert_eq!(b["storage_location"], want.as_str(), "{b}");
+    let (_, got) = rbac
+        .call(MEMBER, "GET", &format!("{UC}/functions/c.s.f"), None)
+        .await;
+    assert_eq!(got["storage_location"], want.as_str(), "{got}");
+    let (_, listed) = rbac
+        .call(
+            MEMBER,
+            "GET",
+            &format!("{UC}/functions?catalog_name=c&schema_name=s"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        listed["functions"][0]["storage_location"],
+        want.as_str(),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn a_function_without_a_storage_root_has_no_location() {
+    let rbac = setup().await;
+    for path in ["catalogs", "schemas"] {
+        let body = if path == "catalogs" {
+            json!({"name": "bare"})
+        } else {
+            json!({"name": "s", "catalog_name": "bare"})
+        };
+        let (s, b) = rbac
+            .call(ADMIN, "POST", &format!("{UC}/{path}"), Some(body))
+            .await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+    }
+    let (s, b) = create_function(&rbac, "bare", "f", json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.get("storage_location").is_none(), "{b}");
+}
+
 #[tokio::test]
 async fn dot_segments_and_empty_segments_are_refused() {
     let rbac = setup().await;
@@ -643,6 +732,146 @@ async fn path_credentials_answer_to_the_securable_at_the_path() {
         .await
         .unwrap();
     assert_authorized(&path_creds(&rbac, MEMBER, "s3://bkt/data/t/p", "READ").await);
+}
+
+/// MEMBER's function `c.s.f`, with `reader` holding EXECUTE and `editor`
+/// MANAGE on it. Returns its location.
+async fn function_with_reader_and_editor(rbac: &RbacApp) -> String {
+    let (s, b) = create_function(rbac, "c", "f", json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let id = b["function_id"].as_str().unwrap().parse().unwrap();
+    for (who, p) in [
+        ("reader", Privilege::Execute),
+        ("editor", Privilege::Manage),
+    ] {
+        let u = rbac.user_id(who).await;
+        rbac.authorizer.grant(u, id, p).await.unwrap();
+    }
+    b["storage_location"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn path_credentials_inside_a_function_answer_to_the_functions_privilege() {
+    let rbac = setup().await;
+    let loc = function_with_reader_and_editor(&rbac).await;
+    let inside = format!("{loc}/_delta_log/0.json");
+    for (sub, read, write) in [
+        ("reader", true, false),
+        ("editor", true, true),
+        (MEMBER, true, true),
+        ("outsider", false, false),
+    ] {
+        for (op, want) in [("READ", read), ("READ_WRITE", write)] {
+            let r = path_creds(&rbac, sub, &inside, op).await;
+            if want {
+                assert_authorized(&r);
+            } else {
+                assert_denied(&r, "on the function at");
+            }
+        }
+    }
+    // The editor's MANAGE is not a read grant elsewhere: only this function.
+    let r = path_creds(&rbac, "editor", "s3://bkt/c/schemas/x", "READ").await;
+    assert_eq!(r.0, StatusCode::FORBIDDEN, "{}", r.1);
+}
+
+async fn function_creds(rbac: &RbacApp, sub: &str, id: &str, op: &str) -> (StatusCode, Value) {
+    rbac.call(
+        sub,
+        "POST",
+        &format!("{UC}/temporary-function-credentials"),
+        Some(json!({"function_id": id, "operation": op})),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn function_credentials_follow_execute_and_manage() {
+    let rbac = setup().await;
+    let loc = function_with_reader_and_editor(&rbac).await;
+    let id = loc.rsplit('/').next().unwrap().to_string();
+    let inside = format!("{loc}/_delta_log/0.json");
+    let allowed = |r: (StatusCode, Value)| {
+        if is_authorized(&r) {
+            true
+        } else {
+            assert_eq!(r.0, StatusCode::FORBIDDEN, "{}", r.1);
+            assert_eq!(r.1["error_code"], "PERMISSION_DENIED", "{}", r.1);
+            false
+        }
+    };
+    for (sub, want) in [
+        ("reader", (true, false)),
+        ("editor", (true, true)),
+        (MEMBER, (true, true)),
+        ("outsider", (false, false)),
+    ] {
+        let got = (
+            allowed(function_creds(&rbac, sub, &id, "READ").await),
+            allowed(function_creds(&rbac, sub, &id, "READ_WRITE").await),
+        );
+        assert_eq!(got, want, "{sub}");
+        let by_path = (
+            allowed(path_creds(&rbac, sub, &inside, "READ").await),
+            allowed(path_creds(&rbac, sub, &inside, "READ_WRITE").await),
+        );
+        assert_eq!(by_path, want, "{sub}: function vs path credentials");
+    }
+    for op in ["READ_VOLUME", "PATH_READ", "WRITE_VOLUME"] {
+        let (s, b) = function_creds(&rbac, MEMBER, &id, op).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{op}: {b}");
+    }
+}
+
+#[tokio::test]
+async fn a_function_without_storage_gets_no_credentials() {
+    let rbac = setup().await;
+    for (path, body) in [
+        ("catalogs", json!({"name": "bare"})),
+        ("schemas", json!({"name": "s", "catalog_name": "bare"})),
+    ] {
+        let (s, b) = rbac
+            .call(ADMIN, "POST", &format!("{UC}/{path}"), Some(body))
+            .await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+    }
+    let (_, b) = create_function(&rbac, "bare", "f", json!({})).await;
+    let id = b["function_id"].as_str().unwrap();
+    let (s, b) = function_creds(&rbac, ADMIN, id, "READ").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(
+        b["message"]
+            .as_str()
+            .unwrap()
+            .contains("no storage location"),
+        "{b}"
+    );
+}
+
+#[tokio::test]
+async fn nothing_may_be_created_over_a_functions_location() {
+    let rbac = setup().await;
+    grant_on_root(&rbac, Privilege::CreateExternalTable).await;
+    grant_on_root(&rbac, Privilege::CreateExternalVolume).await;
+    let loc = function_with_reader_and_editor(&rbac).await;
+    for url in [loc.clone(), format!("{loc}/sub")] {
+        let r = path_creds(&rbac, MEMBER, &url, "PATH_CREATE_TABLE").await;
+        assert_denied(&r, "overlaps the location of a");
+        assert_eq!(
+            create_table(&rbac, MEMBER, "t", &url).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            create_volume(&rbac, MEMBER, "v", "EXTERNAL", &url).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    // The function's location is one of the owners a claim is checked against.
+    let snap_owners = uc_db::repos::location::find_overlapping(&rbac.pool, &loc).await;
+    assert!(
+        snap_owners.iter().any(|o| o.kind == "function"),
+        "{snap_owners:?}"
+    );
 }
 
 #[tokio::test]

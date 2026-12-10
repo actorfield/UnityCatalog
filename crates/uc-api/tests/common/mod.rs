@@ -35,6 +35,13 @@ pub async fn build_test_app() -> (Router, AnyPool) {
 
 /// [`build_test_app`] with the given metadata limits in place of the defaults.
 pub async fn build_test_app_with_limits(limits: Limits) -> (Router, AnyPool) {
+    build_test_app_with(|s| s.with_limits(limits)).await
+}
+
+/// [`build_test_app`] with `configure` applied to its state.
+pub async fn build_test_app_with(
+    configure: impl FnOnce(AppState) -> AppState,
+) -> (Router, AnyPool) {
     let pool = AnyPool::open(Arc::new(MemoryLog::new()))
         .await
         .expect("in-memory log store");
@@ -55,8 +62,8 @@ pub async fn build_test_app_with_limits(limits: Limits) -> (Router, AnyPool) {
         false, // no-auth
         config_dir,
         None, // no OIDC in tests
-    )
-    .with_limits(limits);
+    );
+    let state = configure(state);
 
     let app = Router::new()
         .merge(catalog_api::router(state.clone()))

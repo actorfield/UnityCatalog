@@ -7,11 +7,12 @@ use axum::{extract::State, Extension, Json};
 use std::sync::Arc;
 use uc_auth::UcClaims;
 use uc_credentials::context::{CredentialContext, CredentialOperation};
-use uc_db::repos::{credential, external_location, table, volume};
+use uc_db::repos::{credential, external_location, function, table, volume};
 use uc_errors::{ErrorCode, UcError};
 use uc_openapi::catalog::{
-    GenerateTemporaryModelVersionCredential, GenerateTemporaryPathCredential,
-    GenerateTemporaryTableCredential, GenerateTemporaryVolumeCredential, TemporaryCredentials,
+    GenerateTemporaryFunctionCredential, GenerateTemporaryModelVersionCredential,
+    GenerateTemporaryPathCredential, GenerateTemporaryTableCredential,
+    GenerateTemporaryVolumeCredential, TemporaryCredentials,
 };
 use uc_types::{Privilege, UriScheme};
 
@@ -80,6 +81,52 @@ pub async fn volume_credentials(
 
     let url = volume.storage_location.unwrap_or_default();
     let ctx = build_ctx(&url, to_internal_op(&req.operation), None, &state).await?;
+    Ok(Json(state.credential_vendor.vend(&ctx).await?))
+}
+
+/// Credentials for a function's managed location: `READ` needs EXECUTE or
+/// MANAGE, `READ_WRITE` needs OWNER or MANAGE, the same rules as path
+/// credentials inside it.
+pub async fn function_credentials(
+    State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
+    Json(req): Json<GenerateTemporaryFunctionCredential>,
+) -> Result<Json<TemporaryCredentials>, UcError> {
+    use uc_openapi::catalog::CredentialOperation as Op;
+    let function = function::get_by_id(&state.pool, req.function_id).await?;
+    let (op, needed): (_, &[Privilege]) = match req.operation {
+        Op::Read => (
+            CredentialOperation::Read,
+            &[Privilege::Execute, Privilege::Manage],
+        ),
+        Op::ReadWrite => (
+            CredentialOperation::ReadWrite,
+            &[Privilege::Owner, Privilege::Manage],
+        ),
+        _ => {
+            return Err(UcError::invalid_argument(
+                "a function credential operation is READ or READ_WRITE",
+            ))
+        }
+    };
+    if state.auth_enabled {
+        let user = get_user(&state, &claims).await?;
+        if !state
+            .authorizer
+            .authorize_any(user.id, function.id, needed)
+            .await?
+        {
+            return Err(UcError::permission_denied(
+                "Insufficient privileges on function",
+            ));
+        }
+    }
+    let url = function.storage_location.ok_or_else(|| {
+        UcError::invalid_argument(
+            "the function has no storage location: its schema and catalog have no storage root",
+        )
+    })?;
+    let ctx = build_ctx(&url, op, None, &state).await?;
     Ok(Json(state.credential_vendor.vend(&ctx).await?))
 }
 

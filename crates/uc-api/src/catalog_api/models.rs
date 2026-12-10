@@ -213,10 +213,17 @@ pub async fn delete_model(
     let existing = model::get_model_by_schema_and_name(&state.pool, schema.id, mdl).await?;
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
-        require(&state, user.id, existing.id, Privilege::Owner).await?;
+        require_any(
+            &state,
+            user.id,
+            existing.id,
+            &[Privilege::Owner, Privilege::Manage],
+        )
+        .await?;
     }
     property::delete_for_entity(&state.pool, existing.id, "registered_model").await?;
     model::delete_model(&state.pool, existing.id).await?;
+    remove_authorizations(&state, existing.id).await?;
     Ok(StatusCode::OK)
 }
 

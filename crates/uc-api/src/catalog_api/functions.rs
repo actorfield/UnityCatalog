@@ -7,8 +7,9 @@ use axum::{
 use std::sync::Arc;
 use uc_auth::UcClaims;
 use uc_db::{
+    managed_storage,
     models::function::{FunctionParamRow, FunctionRow},
-    repos::{function, property, schema},
+    repos::{catalog, function, property, schema},
 };
 use uc_errors::UcError;
 use uc_openapi::catalog::{
@@ -39,8 +40,28 @@ pub async fn create(
     }
     validate_sql_name(&fi.name)?;
     state.limits.function(&fi)?;
+    if let Some(language) = fi.external_language.as_deref() {
+        if !state.runtime_allowed(language) {
+            return Err(UcError::invalid_argument(format!(
+                "external_language '{language}' is not a registered runtime: \
+                 SQL or one of --function-runtimes"
+            )));
+        }
+    }
+    // Managed only, as models: credentials are vended for the location, so a
+    // caller must not choose it.
+    if fi.storage_location.is_some() {
+        return Err(UcError::invalid_argument(
+            "storage_location is not accepted for a function; \
+             it is derived from the schema's or catalog's storage root",
+        ));
+    }
     let id = Uuid::now_v7();
     let now = now_ms();
+    // No storage root means no storage; any other error is passed through.
+    let catalog = catalog::get_by_name(&state.pool, &fi.catalog_name).await?;
+    let storage_location = managed_storage::storage_root_of(&catalog, &schema)
+        .map(|root| managed_storage::managed_function_location(&root, schema.id, id));
     let row = FunctionRow {
         id,
         schema_id: schema.id,
@@ -66,6 +87,7 @@ pub async fn create(
         sql_data_access: fi.sql_data_access.clone(),
         security_type: fi.security_type.clone(),
         specific_name: fi.specific_name.clone(),
+        storage_location,
     };
     let created = function::create(&state.pool, &row).await?;
     // Insert input params
@@ -346,5 +368,6 @@ fn to_function_info(
         updated_by: r.updated_by,
         function_id: Some(r.id),
         external_language: r.external_language,
+        storage_location: r.storage_location,
     }
 }

@@ -467,6 +467,10 @@ pub struct FunctionInfo {
     pub function_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_language: Option<String>,
+    /// Where the function's content is kept: managed, derived from the
+    /// storage root. Refused on create.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_location: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -849,6 +853,13 @@ pub struct GenerateTemporaryTableCredential {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GenerateTemporaryVolumeCredential {
     pub volume_id: Uuid,
+    pub operation: CredentialOperation,
+}
+
+/// `READ` or `READ_WRITE` on a function's storage location.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GenerateTemporaryFunctionCredential {
+    pub function_id: Uuid,
     pub operation: CredentialOperation,
 }
 
