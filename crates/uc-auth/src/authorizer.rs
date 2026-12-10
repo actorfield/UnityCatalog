@@ -52,6 +52,23 @@ pub trait Authorizer: Send + Sync {
         &self,
         resource: Uuid,
     ) -> Result<Vec<(Uuid, Vec<Privilege>)>, UcError>;
+    /// Make `member` (a user) a member of `group`: every grant to the group
+    /// then authorizes the member too.
+    async fn add_member(&self, group: Uuid, member: Uuid) -> Result<(), UcError>;
+    async fn remove_member(&self, group: Uuid, member: Uuid) -> Result<(), UcError>;
+    /// The members of `group`.
+    async fn members(&self, group: Uuid) -> Result<Vec<Uuid>, UcError>;
+    /// Forget a deleted group: its memberships and every grant to it.
+    async fn remove_group(&self, group: Uuid) -> Result<(), UcError>;
+    /// Forget a deleted user's memberships.
+    async fn remove_memberships_of(&self, member: Uuid) -> Result<(), UcError>;
+}
+
+/// Membership rows are `g` rows stored as `[group, member]`: the matcher's
+/// `g(p.sub, r.sub)` reads "the granted principal covers the caller", the
+/// same order as `g3`'s `[OWNER, ALL_PRIVILEGES]`. Only these helpers know it.
+fn membership(group: Uuid, member: Uuid) -> Vec<String> {
+    vec![group.to_string(), member.to_string()]
 }
 
 // ── UcAuthorizer (JCasbin-backed) ─────────────────────────────────────────────
@@ -330,6 +347,87 @@ impl Authorizer for UcAuthorizer {
         }
         Ok(map.into_iter().collect())
     }
+
+    async fn add_member(&self, group: Uuid, member: Uuid) -> Result<(), UcError> {
+        let mut enforcer = self.enforcer.write().await;
+        enforcer
+            .add_named_grouping_policy("g", membership(group, member))
+            .await
+            .map_err(|e| {
+                UcError::new(
+                    ErrorCode::Internal,
+                    format!("Casbin add member failed: {e}"),
+                )
+            })?;
+        Ok(())
+    }
+
+    async fn remove_member(&self, group: Uuid, member: Uuid) -> Result<(), UcError> {
+        let mut enforcer = self.enforcer.write().await;
+        enforcer
+            .remove_named_grouping_policy("g", membership(group, member))
+            .await
+            .map_err(|e| {
+                UcError::new(
+                    ErrorCode::Internal,
+                    format!("Casbin remove member failed: {e}"),
+                )
+            })?;
+        Ok(())
+    }
+
+    async fn members(&self, group: Uuid) -> Result<Vec<Uuid>, UcError> {
+        let enforcer = self.enforcer.read().await;
+        let group = group.to_string();
+        Ok(enforcer
+            .get_named_grouping_policy("g")
+            .iter()
+            .filter_map(|row| match row.as_slice() {
+                [g, member, ..] if *g == group => member.parse().ok(),
+                _ => None,
+            })
+            .collect())
+    }
+
+    async fn remove_group(&self, group: Uuid) -> Result<(), UcError> {
+        let mut enforcer = self.enforcer.write().await;
+        let id = group.to_string();
+        // Its memberships (`g` field 0 is the group), then its grants (`p`
+        // field 0 is the principal).
+        enforcer
+            .remove_filtered_named_grouping_policy("g", 0, vec![id.clone()])
+            .await
+            .map_err(|e| {
+                UcError::new(
+                    ErrorCode::Internal,
+                    format!("Casbin remove group failed: {e}"),
+                )
+            })?;
+        enforcer
+            .remove_filtered_policy(0, vec![id])
+            .await
+            .map_err(|e| {
+                UcError::new(
+                    ErrorCode::Internal,
+                    format!("Casbin remove group grants failed: {e}"),
+                )
+            })?;
+        Ok(())
+    }
+
+    async fn remove_memberships_of(&self, member: Uuid) -> Result<(), UcError> {
+        let mut enforcer = self.enforcer.write().await;
+        enforcer
+            .remove_filtered_named_grouping_policy("g", 1, vec![member.to_string()])
+            .await
+            .map_err(|e| {
+                UcError::new(
+                    ErrorCode::Internal,
+                    format!("Casbin remove memberships failed: {e}"),
+                )
+            })?;
+        Ok(())
+    }
 }
 
 // ── AllowingAuthorizer (auth disabled mode) ───────────────────────────────────
@@ -373,6 +471,21 @@ impl Authorizer for AllowingAuthorizer {
         _r: Uuid,
     ) -> Result<Vec<(Uuid, Vec<Privilege>)>, UcError> {
         Ok(vec![])
+    }
+    async fn add_member(&self, _g: Uuid, _m: Uuid) -> Result<(), UcError> {
+        Ok(())
+    }
+    async fn remove_member(&self, _g: Uuid, _m: Uuid) -> Result<(), UcError> {
+        Ok(())
+    }
+    async fn members(&self, _g: Uuid) -> Result<Vec<Uuid>, UcError> {
+        Ok(vec![])
+    }
+    async fn remove_group(&self, _g: Uuid) -> Result<(), UcError> {
+        Ok(())
+    }
+    async fn remove_memberships_of(&self, _m: Uuid) -> Result<(), UcError> {
+        Ok(())
     }
 }
 
@@ -497,6 +610,66 @@ mod tests {
         // Different privilege still not granted
         assert!(!auth
             .authorize(principal, resource, Privilege::Modify)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_grant_to_a_group_authorizes_its_members_while_they_are_members() {
+        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let (group, ann, bob) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let (schema, table) = (Uuid::now_v7(), Uuid::now_v7());
+        auth.add_hierarchy_child(schema, table).await.unwrap();
+        auth.grant(group, schema, Privilege::Select).await.unwrap();
+        let can_read = |who| {
+            let auth = &auth;
+            async move { auth.authorize(who, table, Privilege::Select).await.unwrap() }
+        };
+
+        assert!(!can_read(ann).await, "not a member yet");
+        auth.add_member(group, ann).await.unwrap();
+        assert!(can_read(ann).await, "through the group, and the hierarchy");
+        assert!(!can_read(bob).await, "bob is not a member");
+        assert!(
+            !auth.authorize(ann, table, Privilege::Modify).await.unwrap(),
+            "only what the group was granted"
+        );
+        assert_eq!(auth.members(group).await.unwrap(), [ann]);
+
+        auth.remove_member(group, ann).await.unwrap();
+        assert!(!can_read(ann).await, "removal takes effect at once");
+        assert!(auth.members(group).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn removing_a_group_or_a_user_removes_their_links() {
+        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let (group, ann, bob, resource) = (
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        );
+        auth.grant(group, resource, Privilege::Select)
+            .await
+            .unwrap();
+        auth.add_member(group, ann).await.unwrap();
+        auth.add_member(group, bob).await.unwrap();
+
+        auth.remove_memberships_of(bob).await.unwrap();
+        assert_eq!(auth.members(group).await.unwrap(), [ann]);
+
+        auth.remove_group(group).await.unwrap();
+        assert!(auth.members(group).await.unwrap().is_empty());
+        assert!(
+            auth.list_grants_on_resource(resource)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the group's grants go with it"
+        );
+        assert!(!auth
+            .authorize(ann, resource, Privilege::Select)
             .await
             .unwrap());
     }
