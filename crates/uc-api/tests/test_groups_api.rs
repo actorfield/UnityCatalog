@@ -152,7 +152,7 @@ fn change(principal: &str, add: &[&str], remove: &[&str]) -> Option<Value> {
 
 #[tokio::test]
 async fn the_permissions_api_grants_to_a_group_by_name() {
-    let (app, ann, bob, _id) = setup().await;
+    let (app, ann, bob, id) = setup().await;
     let catalog = catalog_c(&app).await;
 
     let b = ok(
@@ -186,6 +186,25 @@ async fn the_permissions_api_grants_to_a_group_by_name() {
         b["privilege_assignments"],
         json!([{"principal": "team", "privileges": ["USE_CATALOG"]}])
     );
+    // A member's own listing shows what it holds through the group, under
+    // the group's name; a non-member's doesn't.
+    let held = |who: &'static str| {
+        let app = &app;
+        async move {
+            let b = ok(app, ADMIN, "GET", &format!("{PERMS}?principal={who}"), None).await;
+            b["privilege_assignments"].clone()
+        }
+    };
+    assert_eq!(
+        held("ann").await,
+        json!([{"principal": "team", "privileges": ["USE_CATALOG"]}])
+    );
+    assert_eq!(held("bob").await, json!([]));
+    let members =
+        |op: &str| json!([{"op": op, "path": "members", "value": [{"value": ann.to_string()}]}]);
+    patch(&app, ADMIN, &id, members("remove")).await;
+    assert_eq!(held("ann").await, json!([]), "gone with the membership");
+    patch(&app, ADMIN, &id, members("add")).await;
 
     ok(
         &app,
