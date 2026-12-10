@@ -1,6 +1,6 @@
 use crate::{
     catalog_api::helpers::{can_write_volume, get_user, require_caller},
-    catalog_api::locations::{authorize_path, validate_location, PathAccess},
+    catalog_api::locations::{authorize_path, validate_location, PathAccess, PathGrant},
     state::AppState,
 };
 use axum::{extract::State, Extension, Json};
@@ -188,6 +188,7 @@ pub async fn path_credentials(
     Json(req): Json<GenerateTemporaryPathCredential>,
 ) -> Result<Json<TemporaryCredentials>, UcError> {
     validate_location(&req.url)?;
+    let mut grant = PathGrant::Securable;
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
         use uc_openapi::catalog::CredentialOperation as Op;
@@ -201,10 +202,17 @@ pub async fn path_credentials(
                 ))
             }
         };
-        authorize_path(&state, user.id, &req.url, access).await?;
+        grant = authorize_path(&state, user.id, &req.url, access).await?;
     }
 
-    let ctx = build_ctx(&req.url, to_internal_op(&req.operation), None, &state).await?;
+    let op = match (grant, to_internal_op(&req.operation)) {
+        // Authorized by a file object only: that key and its versions, and
+        // no delete, which on a versioned bucket would hide it from everyone.
+        (PathGrant::FileObject, CredentialOperation::Read) => CredentialOperation::ReadVersions,
+        (PathGrant::FileObject, _) => CredentialOperation::WriteVersions,
+        (PathGrant::Securable, op) => op,
+    };
+    let ctx = build_ctx(&req.url, op, None, &state).await?;
     Ok(Json(state.credential_vendor.vend(&ctx).await?))
 }
 

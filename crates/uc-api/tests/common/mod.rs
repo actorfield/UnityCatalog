@@ -264,6 +264,8 @@ pub struct RbacApp {
     pub pool: AnyPool,
     pub authorizer: Arc<uc_auth::UcAuthorizer>,
     pub metastore_id: uuid::Uuid,
+    /// Records every credential request that passed authorization.
+    pub vendor: Arc<CloudCredentialVendor>,
 }
 
 const RBAC_SECRET: &[u8] = b"rbac-test-secret-at-least-32-bytes!!";
@@ -306,12 +308,13 @@ impl RbacApp {
         let state = AppState::new(
             pool.clone(),
             authorizer.clone(),
-            CloudCredentialVendor::new(),
+            CloudCredentialVendor::recording(),
             metastore.id,
             true,
             config_dir,
             Some(oidc),
         );
+        let vendor = state.credential_vendor.clone();
         // Exactly what the server serves.
         let app = uc_api::api_router(state);
         Self {
@@ -319,6 +322,7 @@ impl RbacApp {
             pool,
             authorizer,
             metastore_id: metastore.id,
+            vendor,
         }
     }
 

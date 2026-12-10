@@ -144,6 +144,17 @@ pub enum PathAccess {
     CreateTable,
 }
 
+/// How [`authorize_path`] authorized a path, which decides what is vended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathGrant {
+    /// A privilege on the securable holding the path, or on the external
+    /// location: the usual read or read-write actions.
+    Securable,
+    /// Only a grant on the file object at exactly the path: that key and its
+    /// versions, never a delete.
+    FileObject,
+}
+
 /// What a caller needs on the securable holding a path.
 enum Need {
     /// Any one of these (OWNER and ALL_PRIVILEGES implied by the hierarchy).
@@ -195,7 +206,7 @@ pub async fn authorize_path(
     user_id: Uuid,
     url: &str,
     access: PathAccess,
-) -> Result<(), UcError> {
+) -> Result<PathGrant, UcError> {
     let owners = location::find_overlapping(&state.pool, url).await;
     if access == PathAccess::CreateTable {
         if let Some(o) = owners.first() {
@@ -244,11 +255,11 @@ pub async fn authorize_path(
             }
         };
         if need.met(state, user_id, o.id).await? {
-            return Ok(());
+            return Ok(PathGrant::Securable);
         }
         if o.kind == "volume" {
             if file_grant_allows(state, user_id, o.id, &o.url, url, write).await? {
-                return Ok(());
+                return Ok(PathGrant::FileObject);
             }
             return Err(UcError::permission_denied(format!(
                 "{need} on the volume at '{}', or {} on a file object registered at exactly '{url}', is required",
@@ -286,7 +297,7 @@ pub async fn authorize_path(
         .authorize(user_id, loc.id, privilege.clone())
         .await?
     {
-        Ok(())
+        Ok(PathGrant::Securable)
     } else {
         Err(UcError::permission_denied(format!(
             "{} on external location '{}' is required for path '{url}'",

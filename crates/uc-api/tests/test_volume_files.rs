@@ -16,6 +16,7 @@ use axum::http::StatusCode;
 use common::*;
 use serde_json::{json, Value};
 use uc_auth::Authorizer;
+use uc_credentials::context::CredentialOperation;
 use uc_db::repos::{schema, volume, volume_file};
 use uc_types::Privilege;
 
@@ -239,6 +240,37 @@ async fn writing_needs_write_files_as_well_as_read_files() {
     assert_forbidden(&path_creds(&rbac, GUEST, &url, "READ").await);
 }
 
+/// The operation of the last credential request that passed authorization.
+fn last_vended(rbac: &RbacApp, url: &str) -> CredentialOperation {
+    let ctx = rbac.vendor.seen().pop().expect("nothing vended");
+    assert_eq!(ctx.locations, [url.to_string()]);
+    ctx.operation
+}
+
+#[tokio::test]
+async fn a_file_object_grant_vends_versions_and_never_a_delete() {
+    let (rbac, loc) = setup().await;
+    registered(&rbac, OWNER, "doc").await;
+    grant(&rbac, "doc", GUEST, &["READ_FILES"]).await;
+    let url = format!("{loc}/doc");
+
+    assert_authorized(&path_creds(&rbac, GUEST, &url, "READ").await);
+    assert_eq!(last_vended(&rbac, &url), CredentialOperation::ReadVersions);
+
+    grant(&rbac, "doc", GUEST, &["WRITE_FILES"]).await;
+    for op in ["READ_WRITE", "PATH_READ_WRITE"] {
+        assert_authorized(&path_creds(&rbac, GUEST, &url, op).await);
+        assert_eq!(last_vended(&rbac, &url), CredentialOperation::WriteVersions);
+    }
+
+    // The same key through the volume privilege: the volume's sets, which
+    // delete (for purges and the volume owner's cleanup).
+    assert_authorized(&path_creds(&rbac, WRITER, &url, "READ_WRITE").await);
+    assert_eq!(last_vended(&rbac, &url), CredentialOperation::ReadWrite);
+    assert_authorized(&path_creds(&rbac, OWNER, &url, "READ").await);
+    assert_eq!(last_vended(&rbac, &url), CredentialOperation::Read);
+}
+
 #[tokio::test]
 async fn volume_privileges_still_cover_every_key() {
     let (rbac, loc) = setup().await;
@@ -313,6 +345,40 @@ async fn the_volume_owner_grants_and_revokes_on_objects_others_registered() {
     assert_eq!(s, StatusCode::FORBIDDEN);
     let (s, _) = permissions(&rbac, GUEST, "w.txt", GUEST, &["OWNER"], &[]).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+/// A creator registers in their own volume and hands control of the object to
+/// another principal with an OWNER grant, through `PATCH /permissions`. That
+/// principal then manages it like their own: here, revoking a third
+/// principal's READ_FILES. Their ownership reaches that one key, not the
+/// volume.
+#[tokio::test]
+async fn an_owner_grant_hands_control_of_an_object_to_another_principal() {
+    const CONTROLLER: &str = "controller";
+    let (rbac, loc) = setup().await;
+    registered(&rbac, OWNER, "c.txt").await;
+    grant(&rbac, "c.txt", GUEST, &["READ_FILES"]).await;
+    let url = format!("{loc}/c.txt");
+    assert_authorized(&path_creds(&rbac, GUEST, &url, "READ").await);
+
+    // Before the grant, CONTROLLER can't touch GUEST's grant.
+    let (s, _) = permissions(&rbac, CONTROLLER, "c.txt", GUEST, &[], &["READ_FILES"]).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    grant(&rbac, "c.txt", CONTROLLER, &["OWNER"]).await;
+    let (s, b) = permissions(&rbac, CONTROLLER, "c.txt", GUEST, &[], &["READ_FILES"]).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_forbidden(&path_creds(&rbac, GUEST, &url, "READ").await);
+
+    // CONTROLLER grants and reads the key as its owner...
+    let (s, b) = permissions(&rbac, CONTROLLER, "c.txt", "reader", &["READ_FILES"], &[]).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_authorized(&path_creds(&rbac, "reader", &url, "READ").await);
+    assert_authorized(&path_creds(&rbac, CONTROLLER, &url, "READ_WRITE").await);
+    // ...but owns only that key: not another key, nor the right to register.
+    let other = format!("{loc}/other");
+    assert_forbidden(&path_creds(&rbac, CONTROLLER, &other, "READ").await);
+    assert_forbidden(&register(&rbac, CONTROLLER, "mine").await);
 }
 
 // ── Seeing file objects ─────────────────────────────────────────────────────

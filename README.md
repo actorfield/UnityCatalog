@@ -102,7 +102,7 @@ Requires the server to be running and seeded first.
 | Model Versions | list, create, get, update, finalize, delete |
 | Credentials | list, create, get, update, delete |
 | External Locations | list, create, get, update, delete |
-| Permissions | get, update |
+| Permissions | get, update. The name is the rest of the path, since a `FILE` securable's name (`<volume full name>/<path>`) contains `/` |
 | Metastore | summary |
 | Staging Tables | create |
 | Delta Commits | list, commit |
@@ -167,7 +167,11 @@ on its own, register it as a **file object**:
 - **Credentials.** Path credentials for a key inside a volume are authorized
   by the volume privilege, as before, or by the file object registered at
   exactly that key: `READ_FILES` to read, `READ_FILES` and `WRITE_FILES` to
-  write. They are vended for that key only. The volume root, a parent, a
+  write. They are vended for that key only, with their own actions: read is
+  `GetObject` and `GetObjectVersion`; write adds `PutObject` and multipart
+  uploads, and never `DeleteObject`, so a holder can't hide the object
+  behind a delete marker. Credentials through the volume privilege keep the
+  volume's actions. The volume root, a parent, a
   prefix (`<key>/`) and unregistered keys match no object. A revoke applies to
   the next request.
 - **See.** `GET /volumes/{volume}/files` and `GET /volumes/{volume}/files/{path}`
