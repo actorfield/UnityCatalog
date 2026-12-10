@@ -550,3 +550,76 @@ async fn manage_may_not_change_a_volumes_owner() {
     .await;
     assert_eq!(b["owner"], "mgr");
 }
+
+/// Grants on every object under `c`, then a force-delete of `what`
+/// (`schemas/c.s` or `catalogs/c`). Returns the deleted ids: the schema's
+/// children, then the schema, then (for a catalog) the catalog.
+async fn grant_all_then_force_delete(app: &RbacApp, what: &str) -> Vec<Uuid> {
+    let mut ids = Vec::new();
+    for (path, name, securable, read) in SECURABLES {
+        let b = ok(app, ADMIN, "GET", &format!("{UC}/{path}/{name}"), None).await;
+        ids.push(id_of(&b, path));
+        admin_grant(app, securable, name, "bob", read).await;
+        // carol reaches each child only through the hierarchy.
+        admin_grant(app, "catalog", "c", "carol", read).await;
+    }
+    let s = ok(app, ADMIN, "GET", &format!("{UC}/schemas/c.s"), None).await;
+    ids.push(s["schema_id"].as_str().unwrap().parse().unwrap());
+    admin_grant(app, "schema", "c.s", "bob", "USE_SCHEMA").await;
+    if what.starts_with("catalogs/") {
+        let c = ok(app, ADMIN, "GET", &format!("{UC}/catalogs/c"), None).await;
+        ids.push(c["id"].as_str().unwrap().parse().unwrap());
+    }
+    ok(
+        app,
+        ADMIN,
+        "DELETE",
+        &format!("{UC}/{what}?force=true"),
+        None,
+    )
+    .await;
+    ids
+}
+
+#[tokio::test]
+async fn force_deleting_a_schema_removes_every_grant_and_link_under_it() {
+    let app = setup().await;
+    let carol = app.user_id("carol").await;
+    let ids = grant_all_then_force_delete(&app, "schemas/c.s").await;
+    for id in &ids {
+        assert!(
+            app.authorizer
+                .list_grants_on_resource(*id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "grant rows left behind on {id}"
+        );
+    }
+    // carol's catalog grants stay, but no longer reach the deleted children:
+    // their links, and the schema's link under the catalog, are gone.
+    for ((_, _, _, read), id) in SECURABLES.iter().zip(&ids) {
+        let p = Privilege::from_casbin_str(read).unwrap();
+        assert!(
+            !app.authorizer.authorize(carol, *id, p).await.unwrap(),
+            "{read}: {id} still linked under the catalog"
+        );
+    }
+}
+
+#[tokio::test]
+async fn force_deleting_a_catalog_removes_every_grant_under_it_and_its_own() {
+    let app = setup().await;
+    let ids = grant_all_then_force_delete(&app, "catalogs/c").await;
+    assert_eq!(ids.len(), 5);
+    for id in &ids {
+        assert!(
+            app.authorizer
+                .list_grants_on_resource(*id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "grant rows left behind on {id}"
+        );
+    }
+}

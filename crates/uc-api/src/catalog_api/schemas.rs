@@ -198,33 +198,13 @@ pub async fn delete(
                 ),
             ));
         }
-        // force=true: delete all children
-        let (all_tables, _) = table::list(&state.pool, existing.id, None, 10000).await?;
-        for t in all_tables {
-            table::delete_columns(&state.pool, t.id).await?;
-            property::delete_for_entity(&state.pool, t.id, "table").await?;
-            table::delete(&state.pool, t.id).await?;
-        }
-        let (all_volumes, _) = volume::list(&state.pool, existing.id, None, 10000).await?;
-        for v in all_volumes {
-            volume::delete(&state.pool, v.id).await?;
-        }
-        let (all_funcs, _) = function::list(&state.pool, existing.id, None, 10000).await?;
-        for f in all_funcs {
-            function::delete(&state.pool, f.id).await?;
-        }
-        let (all_models, _) = model::list_models(&state.pool, existing.id, None, 10000).await?;
-        for m in all_models {
-            model::delete_model(&state.pool, m.id).await?;
-        }
+        super::catalogs::delete_schema_children(&state, existing.id).await?;
     }
 
     property::delete_for_entity(&state.pool, existing.id, "schema").await?;
-    state
-        .authorizer
-        .remove_hierarchy_children(existing.id)
-        .await?;
     schema::delete(&state.pool, existing.id).await?;
+    // Its grants and its link under the catalog.
+    remove_authorizations(&state, existing.id).await?;
     Ok(StatusCode::OK)
 }
 

@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::catalog_api::locations::{authorize_location, claim, LocationUse};
 use crate::{
-    catalog_api::helpers::{get_user, validate_sql_name},
+    catalog_api::helpers::{get_user, remove_authorizations, validate_sql_name},
     state::AppState,
 };
 
@@ -275,54 +275,54 @@ pub async fn delete(
         let (all_schemas, _) =
             uc_db::repos::schema::list(&state.pool, existing.id, None, 10000).await?;
         for schema in all_schemas {
-            delete_schema_children(&state.pool, schema.id).await?;
+            delete_schema_children(&state, schema.id).await?;
             property::delete_for_entity(&state.pool, schema.id, "schema").await?;
-            state
-                .authorizer
-                .remove_hierarchy_children(schema.id)
-                .await?;
             uc_db::repos::schema::delete(&state.pool, schema.id).await?;
+            remove_authorizations(&state, schema.id).await?;
         }
     }
 
-    // Remove properties first
     property::delete_for_entity(&state.pool, existing.id, "catalog").await?;
-    // Remove hierarchy
-    state
-        .authorizer
-        .remove_hierarchy_children(existing.id)
-        .await?;
-    // Delete the catalog row
     catalog::delete(&state.pool, &name).await?;
+    // Its grants and its link under the metastore.
+    remove_authorizations(&state, existing.id).await?;
 
     Ok(StatusCode::OK)
 }
 
-/// Delete all children of a schema (tables, volumes, functions, models) without deleting the schema itself.
-async fn delete_schema_children(pool: &uc_db::AnyPool, schema_id: Uuid) -> Result<(), UcError> {
+/// Delete all children of a schema (tables, volumes, functions, models)
+/// without deleting the schema itself, and forget each in the policy store:
+/// its grants and its link under the schema.
+pub(crate) async fn delete_schema_children(
+    state: &AppState,
+    schema_id: Uuid,
+) -> Result<(), UcError> {
     use uc_db::repos::{function, model, table, volume};
+    let pool = &state.pool;
 
-    // Delete tables (with columns and properties)
+    // Tables, with columns and properties.
     let (tables, _) = table::list(pool, schema_id, None, 10000).await?;
     for t in tables {
         table::delete_columns(pool, t.id).await?;
         property::delete_for_entity(pool, t.id, "table").await?;
         table::delete(pool, t.id).await?;
+        remove_authorizations(state, t.id).await?;
     }
-    // Delete volumes
     let (volumes, _) = volume::list(pool, schema_id, None, 10000).await?;
     for v in volumes {
         volume::delete(pool, v.id).await?;
+        remove_authorizations(state, v.id).await?;
     }
-    // Delete functions
     let (funcs, _) = function::list(pool, schema_id, None, 10000).await?;
     for f in funcs {
         function::delete(pool, f.id).await?;
+        remove_authorizations(state, f.id).await?;
     }
-    // Delete registered models (with versions)
+    // Registered models, with their versions.
     let (models, _) = model::list_models(pool, schema_id, None, 10000).await?;
     for m in models {
         model::delete_model(pool, m.id).await?;
+        remove_authorizations(state, m.id).await?;
     }
     Ok(())
 }
