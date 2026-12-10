@@ -318,6 +318,58 @@ async fn delete_removes_grants_and_hierarchy_link() {
     }
 }
 
+/// A registered model is deleted as tables, volumes and functions are: by its
+/// owner or a holder of MANAGE, and its grants and link go with it.
+#[tokio::test]
+async fn model_delete_takes_manage_and_removes_grants_and_link() {
+    let app = setup().await;
+    let m = ok(
+        &app,
+        ADMIN,
+        "POST",
+        &format!("{UC}/models"),
+        Some(json!({"name": "m", "catalog_name": "c", "schema_name": "s"})),
+    )
+    .await;
+    let id: Uuid = m["id"].as_str().unwrap().parse().unwrap();
+    let (bob, carol) = (app.user_id("bob").await, app.user_id("carol").await);
+    admin_grant(&app, "registered_model", "c.s.m", "bob", "EXECUTE").await;
+    admin_grant(&app, "schema", "c.s", "carol", "EXECUTE").await;
+    assert!(app
+        .authorizer
+        .authorize(carol, id, Privilege::Execute)
+        .await
+        .unwrap());
+
+    let (s, _) = app
+        .call("bob", "DELETE", &format!("{UC}/models/c.s.m"), None)
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "EXECUTE is not enough to delete");
+    admin_grant(&app, "registered_model", "c.s.m", "mgr", "MANAGE").await;
+    ok(&app, "mgr", "DELETE", &format!("{UC}/models/c.s.m"), None).await;
+
+    assert!(
+        app.authorizer
+            .list_grants_on_resource(id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "grant rows left behind"
+    );
+    assert!(!app
+        .authorizer
+        .authorize(bob, id, Privilege::Execute)
+        .await
+        .unwrap());
+    assert!(
+        !app.authorizer
+            .authorize(carol, id, Privilege::Execute)
+            .await
+            .unwrap(),
+        "still linked under the schema"
+    );
+}
+
 #[tokio::test]
 async fn recreated_table_does_not_inherit_old_grants() {
     let app = setup().await;
