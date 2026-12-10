@@ -891,31 +891,67 @@ pub struct StagingTableInfo {
 
 // ── Delta Commits ─────────────────────────────────────────────────────────────
 
+/// `GET /delta/preview/commits` request body.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct GetCommitsRequest {
-    pub table_full_name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub starting_version: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ending_version: Option<i64>,
+pub struct DeltaGetCommits {
+    pub table_id: String,
+    /// Required by the spec, but only `table_id` names the table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_uri: Option<String>,
+    pub start_version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_version: Option<i64>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct CommitInfo {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeltaCommitInfo {
     pub version: i64,
     pub timestamp: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub operation: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub file_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub file_size: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub file_modification_timestamp: Option<i64>,
+    pub file_name: String,
+    pub file_size: i64,
+    pub file_modification_timestamp: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct GetCommitsResponse {
-    pub commits_info: Vec<CommitInfo>,
+pub struct DeltaGetCommitsResponse {
+    /// Unbackfilled commits, newest first.
+    pub commits: Vec<DeltaCommitInfo>,
+    /// 0 for a table with no commits.
     pub latest_table_version: i64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct DeltaCommitSchema {
+    #[serde(default)]
+    pub columns: Vec<ColumnInfo>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct DeltaCommitProperties {
+    #[serde(default)]
+    pub properties: HashMap<String, String>,
+}
+
+/// A metadata change carried by a commit.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct DeltaMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<DeltaCommitSchema>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub properties: Option<DeltaCommitProperties>,
+}
+
+/// `POST /delta/preview/commits` request body.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DeltaCommit {
+    pub table_id: String,
+    pub table_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_info: Option<DeltaCommitInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_backfilled_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<DeltaMetadata>,
 }

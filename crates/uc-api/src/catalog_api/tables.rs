@@ -155,36 +155,7 @@ pub async fn create(
     let created = table::create_claiming(&state.pool, &row, claim).await?;
     // Insert columns
     if let Some(ref cols) = req.columns {
-        let col_rows: Vec<ColumnRow> = cols
-            .iter()
-            .enumerate()
-            .map(|(i, c)| ColumnRow {
-                id: Uuid::now_v7(),
-                table_id: id,
-                name: c.name.clone(),
-                ordinal_position: i32::try_from(i).unwrap_or(i32::MAX),
-                type_text: c.type_text.clone().unwrap_or_default(),
-                // #1053: derive type_json from type_text if absent
-                type_json: c.type_json.clone().unwrap_or_else(|| {
-                    c.type_text
-                        .as_deref()
-                        .map(|t| format!(r#"{{\"type\":\"{}\"}}"#, t))
-                        .unwrap_or_default()
-                }),
-                type_name: c
-                    .type_name
-                    .as_ref()
-                    .map(|t| format!("{:?}", t).to_uppercase())
-                    .unwrap_or_default(),
-                type_precision: c.type_precision,
-                type_scale: c.type_scale,
-                type_interval_type: c.type_interval_type.clone(),
-                nullable: c.nullable.unwrap_or(true),
-                comment: c.comment.clone(),
-                partition_index: c.partition_index,
-            })
-            .collect();
-        table::insert_columns(&state.pool, &col_rows).await?;
+        table::insert_columns(&state.pool, &column_rows(id, cols)).await?;
     }
     if let Some(ref props) = req.properties {
         property::replace(&state.pool, id, "table", props).await?;
@@ -402,4 +373,36 @@ fn to_table_info(
         full_name: Some(full_name),
         view_definition: r.view_definition,
     }
+}
+
+/// The stored rows for a table's columns, in the order given.
+pub(crate) fn column_rows(table_id: Uuid, cols: &[ColumnInfo]) -> Vec<ColumnRow> {
+    cols.iter()
+        .enumerate()
+        .map(|(i, c)| ColumnRow {
+            id: Uuid::now_v7(),
+            table_id,
+            name: c.name.clone(),
+            ordinal_position: i32::try_from(i).unwrap_or(i32::MAX),
+            type_text: c.type_text.clone().unwrap_or_default(),
+            // #1053: derive type_json from type_text if absent
+            type_json: c.type_json.clone().unwrap_or_else(|| {
+                c.type_text
+                    .as_deref()
+                    .map(|t| format!(r#"{{\"type\":\"{}\"}}"#, t))
+                    .unwrap_or_default()
+            }),
+            type_name: c
+                .type_name
+                .as_ref()
+                .map(|t| format!("{:?}", t).to_uppercase())
+                .unwrap_or_default(),
+            type_precision: c.type_precision,
+            type_scale: c.type_scale,
+            type_interval_type: c.type_interval_type.clone(),
+            nullable: c.nullable.unwrap_or(true),
+            comment: c.comment.clone(),
+            partition_index: c.partition_index,
+        })
+        .collect()
 }

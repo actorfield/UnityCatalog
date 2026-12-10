@@ -513,12 +513,31 @@ async fn delta_set_columns_is_bounded_and_writes_nothing_when_over() {
 #[tokio::test]
 async fn commit_file_name_is_bounded() {
     let app = app().await;
-    let (s, b) = create_table(&app, "t", json!({})).await;
-    assert_eq!(s, StatusCode::OK, "{b}");
+    post(
+        &app,
+        &format!("{UC}/catalogs"),
+        json!({"name": "m", "storage_root": "file:///tmp/uc-limits/"}),
+    )
+    .await;
+    post(
+        &app,
+        &format!("{UC}/schemas"),
+        json!({"name": "s", "catalog_name": "m"}),
+    )
+    .await;
+    let (s, t) = post(
+        &app,
+        &format!("{UC}/tables"),
+        json!({"name": "t", "catalog_name": "m", "schema_name": "s", "table_type": "MANAGED",
+               "data_source_format": "DELTA", "columns": []}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{t}");
     let uri = format!("{UC}/delta/preview/commits");
     let commit = |version: i64, file_name: &str| {
-        json!({"table_full_name": "c.s.t", "version": version, "timestamp": 1,
-               "file_name": file_name})
+        json!({"table_id": t["table_id"], "table_uri": t["storage_location"],
+               "commit_info": {"version": version, "timestamp": 1, "file_name": file_name,
+                               "file_size": 1, "file_modification_timestamp": 1}})
     };
     let (s, b) = post(&app, &uri, commit(1, "123456789012")).await;
     assert_eq!(s, StatusCode::OK, "{b}");

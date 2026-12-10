@@ -86,6 +86,20 @@ pub async fn get(app: &Router, uri: &str) -> (StatusCode, Value) {
 }
 
 /// Send a POST with JSON body, return (status, body as serde_json::Value).
+/// A GET carrying a JSON body, as the Delta commits API takes one.
+pub async fn get_with_body(app: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, json)
+}
+
 pub async fn post(app: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
     let req = Request::builder()
         .method("POST")
