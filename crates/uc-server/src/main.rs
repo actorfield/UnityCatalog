@@ -88,6 +88,12 @@ struct Args {
     #[arg(long, default_value = "info")]
     log_level: String,
 
+    /// Runtimes a function may name as its `external_language`, besides SQL
+    /// (comma-separated or repeated). Unset: any, as upstream. The server
+    /// never runs a function; an executor does, as the caller.
+    #[arg(long, env = "UC_FUNCTION_RUNTIMES", value_delimiter = ',')]
+    function_runtimes: Vec<String>,
+
     #[command(flatten)]
     limits: LimitArgs,
 }
@@ -342,7 +348,8 @@ async fn main() -> anyhow::Result<()> {
         args.config_dir.clone(),
         oidc_config,
     )
-    .with_limits(args.limits.into());
+    .with_limits(args.limits.into())
+    .with_function_runtimes(args.function_runtimes);
 
     // ── 9. Router assembly ────────────────────────────────────────────────────
     // /delta/v1 is not served: its handlers don't authorize the caller.

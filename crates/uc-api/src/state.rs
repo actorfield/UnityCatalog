@@ -19,6 +19,9 @@ pub struct AppState {
     pub oidc_config: Option<Arc<OidcConfig>>,
     /// Caps on stored metadata; see [`Limits`].
     pub limits: Arc<Limits>,
+    /// The `external_language` values a function may name besides `SQL`.
+    /// Empty: any, as upstream.
+    pub function_runtimes: Arc<[String]>,
 }
 
 impl AppState {
@@ -42,11 +45,29 @@ impl AppState {
             config_dir,
             oidc_config,
             limits: Arc::new(Limits::default()),
+            function_runtimes: Arc::from(Vec::new()),
         }
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = Arc::new(limits);
         self
+    }
+
+    pub fn with_function_runtimes(mut self, runtimes: Vec<String>) -> Self {
+        self.function_runtimes = Arc::from(runtimes);
+        self
+    }
+
+    /// Whether a function may name `language` as its `external_language`:
+    /// `SQL`, or a configured runtime, or anything when none is configured.
+    /// Compared without regard to ASCII case.
+    pub fn runtime_allowed(&self, language: &str) -> bool {
+        self.function_runtimes.is_empty()
+            || language.eq_ignore_ascii_case("SQL")
+            || self
+                .function_runtimes
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(language))
     }
 }

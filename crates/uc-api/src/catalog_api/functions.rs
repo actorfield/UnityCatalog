@@ -40,6 +40,14 @@ pub async fn create(
     }
     validate_sql_name(&fi.name)?;
     state.limits.function(&fi)?;
+    if let Some(language) = fi.external_language.as_deref() {
+        if !state.runtime_allowed(language) {
+            return Err(UcError::invalid_argument(format!(
+                "external_language '{language}' is not a registered runtime: \
+                 SQL or one of --function-runtimes"
+            )));
+        }
+    }
     // Managed only, as models: credentials are vended for the location, so a
     // caller must not choose it.
     if fi.storage_location.is_some() {
