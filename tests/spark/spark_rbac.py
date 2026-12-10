@@ -73,9 +73,8 @@ def session(sub):
         .config(f"spark.sql.catalog.{CATALOG}", "io.unitycatalog.spark.UCSingleCatalog")
         .config(f"spark.sql.catalog.{CATALOG}.uri", UC_URI)
         .config(f"spark.sql.catalog.{CATALOG}.token", mint(sub))
-        # Through the UC REST API (staging tables), not the Delta REST API:
-        # the connector looks for that under /api/2.1/unity-catalog/delta/v1,
-        # and this server serves it at /delta/v1.
+        # Through the UC REST API (staging tables and the commits API), not
+        # the Delta REST API, which this server doesn't serve yet.
         .config(f"spark.sql.catalog.{CATALOG}.deltaRestApi.enabled", "false")
         .config("spark.ui.enabled", "false")
         .getOrCreate()
