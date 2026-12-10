@@ -231,6 +231,8 @@ async fn a_name_shared_by_a_user_and_a_group_is_refused_until_the_group_is_renam
     for body in [
         change("team", &["CREATE_SCHEMA"], &[]),
         change("team", &[], &["USE_CATALOG"]),
+        // The listing's label, copied back, creates no user.
+        change("team (group)", &["USE_CATALOG"], &[]),
     ] {
         let (s, b) = app.call(ADMIN, "PATCH", PERMS, body).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");

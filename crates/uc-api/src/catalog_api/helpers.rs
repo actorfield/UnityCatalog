@@ -212,11 +212,13 @@ pub async fn resolve_principal(state: &AppState, name: &str) -> Result<Principal
 pub async fn listed_name(state: &AppState, p: &Principal) -> Result<String, UcError> {
     if let Principal::Group(g) = p {
         if find_user(state, &g.name).await?.is_some() {
-            return Ok(format!("{} (group)", g.name));
+            return Ok(format!("{}{GROUP_LABEL}", g.name));
         }
     }
     Ok(p.name())
 }
+
+const GROUP_LABEL: &str = " (group)";
 
 /// A grant's principal by id; `None` when neither a user nor a group has
 /// the id.
@@ -248,9 +250,19 @@ pub enum Grantee {
 /// caller can check every principal in a request before writing any.
 /// Limit: an issuer whose subjects contain `@` can't be granted before its
 /// first login.
+///
+/// An unknown `<name> (group)` is refused too: it is a listing's label for a
+/// group whose name a user shares (see [`listed_name`]), and creating a user
+/// by it would show that user under the group's label.
 pub async fn resolve_grantee(state: &AppState, name: &str) -> Result<Grantee, UcError> {
     match resolve_principal(state, name).await {
         Ok(u) => Ok(Grantee::Existing(u)),
+        Err(e) if e.code == uc_errors::ErrorCode::NotFound && name.ends_with(GROUP_LABEL) => {
+            Err(UcError::invalid_argument(format!(
+                "'{name}' is a listing's label, not a principal: rename the group, then \
+                 grant by its name"
+            )))
+        }
         Err(e) if e.code == uc_errors::ErrorCode::NotFound && !name.contains('@') => {
             Ok(Grantee::ToCreate)
         }
