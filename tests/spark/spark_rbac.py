@@ -83,13 +83,14 @@ def session(sub):
 
 
 def expect_denied(what, fn):
-    """`fn` must fail, and the failure must be the server's 403."""
+    """`fn` must fail, and the failure must be the server's 403
+    PERMISSION_DENIED (not some other error that happens to mention 403)."""
     try:
         fn()
     except Exception as e:  # noqa: BLE001 -- Spark wraps the client error variously
         text = str(e)
-        assert "PERMISSION_DENIED" in text or "403" in text, f"{what}: not a 403: {text[:2000]}"
-        print(f"ok   {what}: denied with 403")
+        assert "PERMISSION_DENIED" in text, f"{what}: not PERMISSION_DENIED: {text[:2000]}"
+        print(f"ok   {what}: denied with 403 PERMISSION_DENIED")
         return
     raise AssertionError(f"{what}: succeeded, expected 403")
 
@@ -100,7 +101,32 @@ def setup():
     status, _ = rest(ADMIN, "GET", f"/catalogs/{CATALOG}")
     if status == 200:
         rest(ADMIN, "DELETE", f"/catalogs/{CATALOG}?force=true")
-    must(ADMIN, "POST", "/catalogs", {"name": CATALOG, "storage_root": f"file://{WAREHOUSE}"})
+    # A storage root, and an external table, must sit under an external
+    # location; the writer needs CREATE_EXTERNAL_TABLE on it.
+    if rest(ADMIN, "GET", "/external-locations/warehouse")[0] != 200:
+        must(
+            ADMIN,
+            "POST",
+            "/credentials",
+            {
+                "name": "warehouse",
+                "purpose": "AWS_IAM_ROLE",
+                "aws_iam_role": {"role_arn": "arn:aws:iam::000000000000:role/none"},
+            },
+        )
+        must(
+            ADMIN,
+            "POST",
+            "/external-locations",
+            {"name": "warehouse", "url": f"file://{WAREHOUSE}", "credential_name": "warehouse"},
+        )
+    must(
+        ADMIN,
+        "PATCH",
+        "/permissions/external_location/warehouse",
+        {"changes": [{"principal": WRITER, "add": ["CREATE_EXTERNAL_TABLE"], "remove": []}]},
+    )
+    must(ADMIN, "POST", "/catalogs", {"name": CATALOG, "storage_root": f"file://{WAREHOUSE}/{CATALOG}"})
     must(ADMIN, "POST", "/schemas", {"name": SCHEMA, "catalog_name": CATALOG})
     # USE_* are not enforced yet (#21); granted anyway so the check keeps
     # passing once they are.
@@ -154,9 +180,14 @@ def as_outsider():
         "outsider: INSERT", lambda: spark.sql(f"INSERT INTO {FULL} VALUES (9, 'x')")
     )
 
-    # The outsider changed nothing.
-    rows = must(ADMIN, "GET", f"/tables/{FULL}")
-    assert rows["owner"] == WRITER, rows
+    # The outsider changed nothing: same owner, and the writer still reads
+    # exactly its own rows (the refused INSERT didn't land).
+    table = must(ADMIN, "GET", f"/tables/{FULL}")
+    assert table["owner"] == WRITER, table
+    spark = session(WRITER)
+    rows = sorted(tuple(r) for r in spark.sql(f"SELECT id, name FROM {FULL}").collect())
+    assert rows == [(1, "a"), (2, "b"), (3, "c")], rows
+    print("ok   outsider: the table is unchanged (owner, and the writer's 3 rows)")
 
 
 def main():
