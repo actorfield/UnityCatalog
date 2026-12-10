@@ -378,6 +378,44 @@ pub struct ListVolumesResponseContent {
     pub next_page_token: Option<String>,
 }
 
+// ── Volume files ──────────────────────────────────────────────────────────────
+
+/// A file object: one exact key inside a volume, granted on its own.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct VolumeFileInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<Uuid>,
+    /// The volume's `catalog.schema.name`.
+    pub volume_full_name: String,
+    /// Relative to the volume's storage location.
+    pub path: String,
+    /// `<volume full name>/<path>`: the name grants use (securable type `FILE`).
+    pub full_name: String,
+    /// The key's full location, as path credentials are requested for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_location: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RegisterVolumeFileRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ListVolumeFilesResponse {
+    pub files: Vec<VolumeFileInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_page_token: Option<String>,
+}
+
 // ── Functions ─────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Serialize, Deserialize)]

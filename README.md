@@ -96,12 +96,13 @@ Requires the server to be running and seeded first.
 | Schemas | list, create, get, update, delete |
 | Tables | list, create, get, delete |
 | Volumes | list, create, get, update, delete |
+| Volume files | register, list, get, delete |
 | Functions | list, create, get, update, delete |
 | Registered Models | list, create, get, update, delete |
 | Model Versions | list, create, get, update, finalize, delete |
 | Credentials | list, create, get, update, delete |
 | External Locations | list, create, get, update, delete |
-| Permissions | get, update |
+| Permissions | get, update. The name is the rest of the path, since a `FILE` securable's name (`<volume full name>/<path>`) contains `/` |
 | Metastore | summary |
 | Staging Tables | create |
 | Delta Commits | list, commit |
@@ -147,6 +148,39 @@ consistent, bounded by `--refresh-interval-secs`.
 
 See [docs/log-structured-metadata.md](docs/log-structured-metadata.md) for the
 design and its limits.
+
+## File objects inside a volume
+
+`READ_VOLUME` and `WRITE_VOLUME` cover every key in a volume. To grant one key
+on its own, register it as a **file object**:
+
+- **Register.** `POST /volumes/{volume}/files` with `{"path": "<key>"}`, the
+  key relative to the volume's location. It needs `READ_VOLUME` and
+  `WRITE_VOLUME` (or `OWNER`) on the volume, and the caller owns the object.
+  The path is one exact key: no leading or trailing `/`, no empty, `.` or `..`
+  segments, and nothing a storage location refuses (`*`, `$`,
+  percent-escapes, ...).
+- **Grant.** The securable type is `FILE`, named `<volume full name>/<path>`:
+  `PATCH /permissions/FILE/c.s.v/a/b.txt`. The object is linked under its
+  volume, so an owner of the volume, schema or catalog owns it too, and grants
+  on it as on any securable.
+- **Credentials.** Path credentials for a key inside a volume are authorized
+  by the volume privilege, as before, or by the file object registered at
+  exactly that key: `READ_FILES` to read, `READ_FILES` and `WRITE_FILES` to
+  write. They are vended for that key only, with their own actions: read is
+  `GetObject` and `GetObjectVersion`; write adds `PutObject` and multipart
+  uploads, and never `DeleteObject`, so a holder can't hide the object
+  behind a delete marker. Credentials through the volume privilege keep the
+  volume's actions. The volume root, a parent, a
+  prefix (`<key>/`) and unregistered keys match no object. A revoke applies to
+  the next request.
+- **See.** `GET /volumes/{volume}/files` and `GET /volumes/{volume}/files/{path}`
+  show an object to holders of `READ_FILES` or `MANAGE` on it, or `READ_VOLUME`
+  on the volume.
+- **Delete.** `DELETE /volumes/{volume}/files/{path}` (`OWNER` or `MANAGE`)
+  removes the object and its grants. Deleting the volume, or force-deleting
+  its schema or catalog, removes its objects too. Stored bytes are never
+  touched.
 
 ## Functions
 

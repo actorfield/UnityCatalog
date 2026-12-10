@@ -25,6 +25,7 @@ use crate::models::{
     table::{ColumnRow, TableRow},
     user::UserRow,
     volume::VolumeRow,
+    volume_file::VolumeFileRow,
 };
 use uc_errors::{ErrorCode, UcError};
 
@@ -42,6 +43,7 @@ pub enum Row {
     Table(TableRow),
     Column(ColumnRow),
     Volume(VolumeRow),
+    VolumeFile(VolumeFileRow),
     Function(FunctionRow),
     FunctionParameter(FunctionParamRow),
     RegisteredModel(RegisteredModelRow),
@@ -75,6 +77,7 @@ pub fn from_body(kind: EntityKind, body: &serde_json::Value) -> Result<Row, UcEr
         EntityKind::Table => Row::Table(parse(kind, body)?),
         EntityKind::Column => Row::Column(parse(kind, body)?),
         EntityKind::Volume => Row::Volume(parse(kind, body)?),
+        EntityKind::VolumeFile => Row::VolumeFile(parse(kind, body)?),
         EntityKind::Function => Row::Function(parse(kind, body)?),
         EntityKind::FunctionParameter => Row::FunctionParameter(parse(kind, body)?),
         EntityKind::RegisteredModel => Row::RegisteredModel(parse(kind, body)?),
@@ -101,6 +104,7 @@ impl Row {
             Row::Table(r) => v(serde_json::to_value(r)),
             Row::Column(r) => v(serde_json::to_value(r)),
             Row::Volume(r) => v(serde_json::to_value(r)),
+            Row::VolumeFile(r) => v(serde_json::to_value(r)),
             Row::Function(r) => v(serde_json::to_value(r)),
             Row::FunctionParameter(r) => v(serde_json::to_value(r)),
             Row::RegisteredModel(r) => v(serde_json::to_value(r)),
@@ -123,6 +127,7 @@ impl Row {
             Row::Table(_) => EntityKind::Table,
             Row::Column(_) => EntityKind::Column,
             Row::Volume(_) => EntityKind::Volume,
+            Row::VolumeFile(_) => EntityKind::VolumeFile,
             Row::Function(_) => EntityKind::Function,
             Row::FunctionParameter(_) => EntityKind::FunctionParameter,
             Row::RegisteredModel(_) => EntityKind::RegisteredModel,

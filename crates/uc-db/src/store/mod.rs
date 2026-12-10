@@ -510,6 +510,9 @@ fn natural_key_for(row: &Row) -> Option<String> {
         // UNIQUE(schema_id, name)
         Row::Table(r) => Some(format!("{}\u{0}{}", r.schema_id, r.name)),
         Row::Volume(r) => Some(format!("{}\u{0}{}", r.schema_id, r.name)),
+        // UNIQUE(volume_id, path): the lookup path credentials make. A path
+        // can't hold NUL (control characters are refused).
+        Row::VolumeFile(r) => Some(format!("{}\u{0}{}", r.volume_id, r.path)),
         Row::Function(r) => Some(format!("{}\u{0}{}", r.schema_id, r.name)),
         Row::RegisteredModel(r) => Some(format!("{}\u{0}{}", r.schema_id, r.name)),
         // UNIQUE(table_id, ordinal_position). Padded so the index also serves

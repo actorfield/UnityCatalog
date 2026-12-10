@@ -206,6 +206,8 @@ pub enum SecurableType {
     Schema,
     Table,
     Volume,
+    /// One registered key inside a volume, named `<volume full name>/<path>`.
+    File,
     Function,
     RegisteredModel,
     ExternalLocation,
@@ -220,6 +222,7 @@ impl SecurableType {
             "SCHEMA" => Some(Self::Schema),
             "TABLE" => Some(Self::Table),
             "VOLUME" => Some(Self::Volume),
+            "FILE" => Some(Self::File),
             "FUNCTION" => Some(Self::Function),
             "REGISTERED_MODEL" | "MODEL" => Some(Self::RegisteredModel),
             "EXTERNAL_LOCATION" => Some(Self::ExternalLocation),
@@ -359,6 +362,10 @@ mod tests {
         assert!(matches!(
             SecurableType::parse("VOLUME"),
             Some(SecurableType::Volume)
+        ));
+        assert!(matches!(
+            SecurableType::parse("file"),
+            Some(SecurableType::File)
         ));
         assert!(matches!(
             SecurableType::parse("FUNCTION"),

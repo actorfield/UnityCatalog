@@ -148,7 +148,9 @@ pub async fn update(
         .await
 }
 
-pub async fn delete(store: &Store, id: Uuid) -> Result<(), UcError> {
+/// Delete the volume and, in the same commit, its file objects. Returns the
+/// file objects' ids, whose grants the caller then removes.
+pub async fn delete(store: &Store, id: Uuid) -> Result<Vec<Uuid>, UcError> {
     store
         .commit("DROP VOLUME", |snap| {
             if snap.get(EntityKind::Volume, id).is_none() {
@@ -157,13 +159,12 @@ pub async fn delete(store: &Store, id: Uuid) -> Result<(), UcError> {
                     format!("Volume '{}' not found", id),
                 ));
             }
-            Ok((
-                vec![Action::Remove {
-                    kind: EntityKind::Volume,
-                    id,
-                }],
-                (),
-            ))
+            let (mut actions, files) = super::volume_file::removals_for_volume(snap, id);
+            actions.push(Action::Remove {
+                kind: EntityKind::Volume,
+                id,
+            });
+            Ok((actions, files))
         })
         .await
 }

@@ -23,6 +23,8 @@ pub struct CloudCredentialVendor {
     /// Cache key: role_arn + sorted locations joined
     cache: Mutex<HashMap<String, CachedCredential>>,
     aws: Option<AwsCredentialVendor>,
+    /// With [`Self::recording`], every context asked for, in order.
+    seen: Option<Mutex<Vec<CredentialContext>>>,
 }
 
 impl Default for CloudCredentialVendor {
@@ -30,6 +32,7 @@ impl Default for CloudCredentialVendor {
         Self {
             cache: Mutex::new(HashMap::new()),
             aws: None,
+            seen: None,
         }
     }
 }
@@ -46,10 +49,34 @@ impl CloudCredentialVendor {
         Self {
             cache: Mutex::new(HashMap::new()),
             aws: Some(AwsCredentialVendor::new()),
+            seen: None,
         }
     }
 
+    /// A vendor without AWS that keeps every context it is asked to vend, so
+    /// a test can see what would have been vended (the location and the
+    /// operation, which decides the session policy).
+    pub fn recording() -> Self {
+        Self {
+            seen: Some(Mutex::new(Vec::new())),
+            ..Self::default()
+        }
+    }
+
+    /// The contexts a [`Self::recording`] vendor was asked for; empty for any
+    /// other vendor.
+    pub fn seen(&self) -> Vec<CredentialContext> {
+        self.seen.as_ref().map_or_else(Vec::new, |s| {
+            s.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        })
+    }
+
     pub async fn vend(&self, ctx: &CredentialContext) -> Result<TemporaryCredentials, UcError> {
+        if let Some(seen) = &self.seen {
+            seen.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(ctx.clone());
+        }
         // Local filesystem — no credentials needed, skip cache
         if matches!(ctx.scheme, UriScheme::File | UriScheme::Null) {
             return Ok(TemporaryCredentials::default());
@@ -185,13 +212,12 @@ impl AwsCredentialVendor {
         // Without a session policy the credentials carried the role's every
         // right: any key in the bucket, and writes for a read. Fail closed on
         // a location this cannot scope rather than hand those out.
-        let policy = session_policy(&ctx.locations, is_write_operation(&ctx.operation))
-            .ok_or_else(|| {
-                UcError::new(
-                    ErrorCode::InvalidArgument,
-                    "No S3 location to scope the credentials to",
-                )
-            })?;
+        let policy = session_policy(&ctx.locations, &ctx.operation).ok_or_else(|| {
+            UcError::new(
+                ErrorCode::InvalidArgument,
+                "No S3 location to scope the credentials to",
+            )
+        })?;
 
         let mut req = sts_client
             .assume_role()
@@ -250,19 +276,53 @@ impl AwsCredentialVendor {
 /// Maps a credential operation to whether it requires write (PUT) access.
 /// Pure mapping, no AWS calls — kept separate so it's cheaply unit-testable.
 fn is_write_operation(op: &crate::context::CredentialOperation) -> bool {
-    matches!(op, crate::context::CredentialOperation::ReadWrite)
+    use crate::context::CredentialOperation as Op;
+    matches!(op, Op::ReadWrite | Op::WriteVersions)
+}
+
+/// The object actions a session policy allows for `op`.
+fn object_actions(op: &crate::context::CredentialOperation) -> &'static [&'static str] {
+    use crate::context::CredentialOperation as Op;
+    match op {
+        Op::Read => &["s3:GetObject"],
+        Op::ReadWrite => &[
+            "s3:GetObject",
+            "s3:PutObject",
+            "s3:DeleteObject",
+            "s3:AbortMultipartUpload",
+            "s3:ListMultipartUploadParts",
+        ],
+        Op::ReadVersions => &["s3:GetObject", "s3:GetObjectVersion"],
+        // No DeleteObject or DeleteObjectVersion.
+        Op::WriteVersions => &[
+            "s3:GetObject",
+            "s3:GetObjectVersion",
+            "s3:PutObject",
+            "s3:AbortMultipartUpload",
+            "s3:ListMultipartUploadParts",
+        ],
+    }
 }
 
 /// The STS session policy for `locations`: the object at each location and
 /// the objects below it (`s3://bucket/<location>` and `.../<location>/...`),
-/// read-only unless `write`.
+/// with the actions [`object_actions`] gives for `op`.
+///
+/// For a file object (`ReadVersions` / `WriteVersions`) the scope is the one
+/// key and nothing else: not the keys below it, and no `ListBucket`, whose
+/// prefix condition would also list sibling names that start with the key.
 ///
 /// Exactly the location the caller was authorized for, nothing wider: a
 /// broader scope would reach other securables' data under the same prefix.
 /// The role's own policy still bounds everything; a session policy can only
 /// narrow it. `None` when no location is S3-shaped with a key to scope to, or
 /// any location contains a policy wildcard or variable (`*`, `?`, `$`).
-fn session_policy(locations: &[String], write: bool) -> Option<String> {
+fn session_policy(
+    locations: &[String],
+    op: &crate::context::CredentialOperation,
+) -> Option<String> {
+    use crate::context::CredentialOperation as Op;
+    let one_key = matches!(op, Op::ReadVersions | Op::WriteVersions);
     // `*` and `?` are wildcards in a policy's resources and `StringLike`, and
     // `$` starts a variable. A location carrying one would widen the scope, so
     // refuse it outright (locations are validated against these when set; this
@@ -284,24 +344,23 @@ fn session_policy(locations: &[String], write: bool) -> Option<String> {
     scopes.sort_unstable();
     scopes.dedup();
 
-    let mut object_actions = vec!["s3:GetObject"];
-    if write {
-        object_actions.extend([
-            "s3:PutObject",
-            "s3:DeleteObject",
-            "s3:AbortMultipartUpload",
-            "s3:ListMultipartUploadParts",
-        ]);
-    }
+    let actions = object_actions(op);
     let mut statements = Vec::new();
     for (bucket, prefix) in scopes {
+        let mut resources = vec![format!("arn:aws:s3:::{bucket}/{prefix}")];
+        if one_key {
+            statements.push(serde_json::json!({
+                "Effect": "Allow",
+                "Action": actions,
+                "Resource": resources,
+            }));
+            continue;
+        }
+        resources.push(format!("arn:aws:s3:::{bucket}/{prefix}/*"));
         statements.push(serde_json::json!({
             "Effect": "Allow",
-            "Action": object_actions,
-            "Resource": [
-                format!("arn:aws:s3:::{bucket}/{prefix}"),
-                format!("arn:aws:s3:::{bucket}/{prefix}/*"),
-            ],
+            "Action": actions,
+            "Resource": resources,
         }));
         statements.push(serde_json::json!({
             "Effect": "Allow",
@@ -430,13 +489,58 @@ mod tests {
             "s3://bkt/org/${aws:username}",
         ] {
             let l = vec!["s3://bkt/org/ok".to_string(), bad.to_string()];
-            assert_eq!(session_policy(&l, false), None, "{bad}");
+            assert_eq!(
+                session_policy(&l, &CredentialOperation::Read),
+                None,
+                "{bad}"
+            );
         }
     }
 
     fn policy(locations: &[&str], write: bool) -> serde_json::Value {
+        let op = if write {
+            CredentialOperation::ReadWrite
+        } else {
+            CredentialOperation::Read
+        };
+        policy_for(locations, &op)
+    }
+
+    fn policy_for(locations: &[&str], op: &CredentialOperation) -> serde_json::Value {
         let l: Vec<String> = locations.iter().map(|s| s.to_string()).collect();
-        serde_json::from_str(&session_policy(&l, write).unwrap()).unwrap()
+        serde_json::from_str(&session_policy(&l, op).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_file_object_read_reads_one_key_and_its_versions_only() {
+        let p = policy_for(&["s3://bkt/v/doc"], &CredentialOperation::ReadVersions);
+        assert_eq!(
+            p["Statement"],
+            serde_json::json!([{
+                "Effect": "Allow",
+                "Action": ["s3:GetObject", "s3:GetObjectVersion"],
+                "Resource": ["arn:aws:s3:::bkt/v/doc"],
+            }])
+        );
+    }
+
+    #[test]
+    fn a_file_object_write_adds_versions_but_never_deletes() {
+        let p = policy_for(&["s3://bkt/v/doc/"], &CredentialOperation::WriteVersions);
+        assert_eq!(
+            p["Statement"],
+            serde_json::json!([{
+                "Effect": "Allow",
+                "Action": ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject",
+                           "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"],
+                "Resource": ["arn:aws:s3:::bkt/v/doc"],
+            }])
+        );
+        let text = p.to_string();
+        assert!(!text.contains("Delete"), "{text}");
+        assert!(!text.contains("ListBucket"), "{text}");
+        assert!(is_write_operation(&CredentialOperation::WriteVersions));
+        assert!(!is_write_operation(&CredentialOperation::ReadVersions));
     }
 
     #[test]
@@ -498,13 +602,13 @@ mod tests {
 
     #[test]
     fn nothing_to_scope_to_is_none() {
-        assert!(session_policy(&[], false).is_none());
+        assert!(session_policy(&[], &CredentialOperation::Read).is_none());
         assert!(
-            session_policy(&["s3://bkt".into()], false).is_none(),
+            session_policy(&["s3://bkt".into()], &CredentialOperation::Read).is_none(),
             "a bare bucket"
         );
-        assert!(session_policy(&["s3://bkt/".into()], false).is_none());
-        assert!(session_policy(&["file:///tmp/x".into()], false).is_none());
+        assert!(session_policy(&["s3://bkt/".into()], &CredentialOperation::Read).is_none());
+        assert!(session_policy(&["file:///tmp/x".into()], &CredentialOperation::Read).is_none());
     }
 
     #[tokio::test]

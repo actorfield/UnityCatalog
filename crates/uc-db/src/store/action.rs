@@ -37,6 +37,8 @@ pub enum EntityKind {
     Table,
     Column,
     Volume,
+    /// A registered key inside a volume (`repos::volume_file`).
+    VolumeFile,
     Function,
     FunctionParameter,
     RegisteredModel,

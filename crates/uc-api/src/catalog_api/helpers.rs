@@ -342,7 +342,8 @@ pub struct PrincipalFields<'a> {
     /// `None` for a response with no owner (a model version).
     pub owner: Option<&'a mut Option<String>>,
     pub created_by: &'a mut Option<String>,
-    pub updated_by: &'a mut Option<String>,
+    /// `None` for a response that is never updated (a file object).
+    pub updated_by: Option<&'a mut Option<String>>,
 }
 
 /// A response that names principals.
@@ -357,7 +358,7 @@ macro_rules! names_principals {
                 PrincipalFields {
                     owner: Some(&mut self.owner),
                     created_by: &mut self.created_by,
-                    updated_by: &mut self.updated_by,
+                    updated_by: Some(&mut self.updated_by),
                 }
             }
         }
@@ -380,7 +381,17 @@ impl NamesPrincipals for uc_openapi::catalog::ModelVersionInfo {
         PrincipalFields {
             owner: None,
             created_by: &mut self.created_by,
-            updated_by: &mut self.updated_by,
+            updated_by: Some(&mut self.updated_by),
+        }
+    }
+}
+
+impl NamesPrincipals for uc_openapi::catalog::VolumeFileInfo {
+    fn principal_fields(&mut self) -> PrincipalFields<'_> {
+        PrincipalFields {
+            owner: Some(&mut self.owner),
+            created_by: &mut self.created_by,
+            updated_by: None,
         }
     }
 }
@@ -393,13 +404,9 @@ pub async fn name_principals<T: NamesPrincipals>(
     info: &mut T,
 ) -> Result<(), UcError> {
     let fields = info.principal_fields();
-    for field in [
-        fields.owner,
-        Some(fields.created_by),
-        Some(fields.updated_by),
-    ]
-    .into_iter()
-    .flatten()
+    for field in [fields.owner, Some(fields.created_by), fields.updated_by]
+        .into_iter()
+        .flatten()
     {
         let Some(id) = field.as_deref().and_then(|v| Uuid::parse_str(v).ok()) else {
             continue;

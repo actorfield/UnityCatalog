@@ -240,7 +240,11 @@ pub async fn delete(
         .await?;
     }
     property::delete_for_entity(&state.pool, existing.id, "volume").await?;
-    volume::delete(&state.pool, existing.id).await?;
+    // Its file objects go in the same commit; then their grants and links.
+    let files = volume::delete(&state.pool, existing.id).await?;
+    for f in files {
+        remove_authorizations(&state, f).await?;
+    }
     remove_authorizations(&state, existing.id).await?;
     Ok(StatusCode::OK)
 }

@@ -291,7 +291,10 @@ pub(crate) async fn delete_schema_children(
     }
     let (volumes, _) = volume::list(pool, schema_id, None, 10000).await?;
     for v in volumes {
-        volume::delete(pool, v.id).await?;
+        // With its file objects, and their grants.
+        for f in volume::delete(pool, v.id).await? {
+            remove_authorizations(state, f).await?;
+        }
         remove_authorizations(state, v.id).await?;
     }
     let (funcs, _) = function::list(pool, schema_id, None, 10000).await?;
