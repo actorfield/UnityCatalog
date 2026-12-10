@@ -1,6 +1,6 @@
 use crate::{
     catalog_api::helpers::{can_write_volume, get_user, require_caller},
-    catalog_api::locations::{authorize_path, validate_location},
+    catalog_api::locations::{authorize_path, validate_location, PathAccess},
     state::AppState,
 };
 use axum::{extract::State, Extension, Json};
@@ -21,6 +21,7 @@ pub async fn table_credentials(
     Json(req): Json<GenerateTemporaryTableCredential>,
 ) -> Result<Json<TemporaryCredentials>, UcError> {
     let table = table::get_by_id(&state.pool, req.table_id).await?;
+    refuse_path_operation(&req.operation)?;
 
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
@@ -56,6 +57,7 @@ pub async fn volume_credentials(
     Json(req): Json<GenerateTemporaryVolumeCredential>,
 ) -> Result<Json<TemporaryCredentials>, UcError> {
     let volume = volume::get_by_id(&state.pool, req.volume_id).await?;
+    refuse_path_operation(&req.operation)?;
 
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
@@ -87,6 +89,7 @@ pub async fn model_version_credentials(
     Json(req): Json<GenerateTemporaryModelVersionCredential>,
 ) -> Result<Json<TemporaryCredentials>, UcError> {
     use uc_db::repos::{model, schema};
+    refuse_path_operation(&req.operation)?;
     let schema = schema::get_by_full_name(&state.pool, &req.catalog_name, &req.schema_name).await?;
     let model =
         model::get_model_by_schema_and_name(&state.pool, schema.id, &req.model_name).await?;
@@ -140,15 +143,33 @@ pub async fn path_credentials(
     validate_location(&req.url)?;
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
-        let write = !matches!(
-            req.operation,
-            uc_openapi::catalog::CredentialOperation::Read
-        );
-        authorize_path(&state, user.id, &req.url, write).await?;
+        use uc_openapi::catalog::CredentialOperation as Op;
+        let access = match req.operation {
+            Op::Read | Op::PathRead => PathAccess::Read,
+            Op::ReadWrite | Op::PathReadWrite => PathAccess::Write,
+            Op::PathCreateTable => PathAccess::CreateTable,
+            _ => {
+                return Err(UcError::invalid_argument(
+                    "a path operation is one of READ, READ_WRITE, PATH_READ, PATH_READ_WRITE, PATH_CREATE_TABLE",
+                ))
+            }
+        };
+        authorize_path(&state, user.id, &req.url, access).await?;
     }
 
     let ctx = build_ctx(&req.url, to_internal_op(&req.operation), None, &state).await?;
     Ok(Json(state.credential_vendor.vend(&ctx).await?))
+}
+
+/// The PATH_* operations are for temporary-path-credentials only.
+fn refuse_path_operation(op: &uc_openapi::catalog::CredentialOperation) -> Result<(), UcError> {
+    use uc_openapi::catalog::CredentialOperation as Op;
+    match op {
+        Op::PathRead | Op::PathReadWrite | Op::PathCreateTable => Err(UcError::invalid_argument(
+            "PATH_READ, PATH_READ_WRITE and PATH_CREATE_TABLE are only for temporary-path-credentials",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Maps the public, per-resource-type openapi operation enum (which distinguishes
@@ -159,10 +180,14 @@ pub async fn path_credentials(
 fn to_internal_op(op: &uc_openapi::catalog::CredentialOperation) -> CredentialOperation {
     use uc_openapi::catalog::CredentialOperation as Op;
     match op {
-        Op::Read | Op::ReadVolume | Op::ReadModelVersion => CredentialOperation::Read,
-        Op::ReadWrite | Op::WriteVolume | Op::ReadWriteModelVersion => {
-            CredentialOperation::ReadWrite
+        Op::Read | Op::ReadVolume | Op::ReadModelVersion | Op::PathRead => {
+            CredentialOperation::Read
         }
+        Op::ReadWrite
+        | Op::WriteVolume
+        | Op::ReadWriteModelVersion
+        | Op::PathReadWrite
+        | Op::PathCreateTable => CredentialOperation::ReadWrite,
     }
 }
 

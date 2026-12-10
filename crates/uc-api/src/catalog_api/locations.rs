@@ -136,19 +136,40 @@ pub async fn authorize_location(
     }
 }
 
+/// What path credentials are for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathAccess {
+    Read,
+    Write,
+    CreateTable,
+}
+
 /// Authorize path credentials for `url`, as upstream does: if a securable
 /// holds the path, its own privilege decides (the privilege its own credential
 /// endpoint asks for); only a path no securable holds falls back to
 /// READ_FILES / WRITE_FILES on the external location covering it. A path that
 /// contains a securable, or lies in a storage root's managed area outside any
 /// securable, is refused: it would reach data the securables' privileges guard.
+///
+/// `PathAccess::CreateTable` is for a table that doesn't exist yet: the path
+/// must not overlap any securable, and the caller needs CREATE_EXTERNAL_TABLE
+/// on the external location covering it, as upstream.
 pub async fn authorize_path(
     state: &AppState,
     user_id: Uuid,
     url: &str,
-    write: bool,
+    access: PathAccess,
 ) -> Result<(), UcError> {
     let owners = location::find_overlapping(&state.pool, url).await;
+    if access == PathAccess::CreateTable {
+        if let Some(o) = owners.first() {
+            return Err(UcError::permission_denied(format!(
+                "path '{url}' overlaps the location of a {} ('{}')",
+                o.kind, o.url
+            )));
+        }
+    }
+    let write = access != PathAccess::Read;
     let is_area = |o: &location::Owner| matches!(o.kind, "catalog" | "schema");
     // `url` is at or below the securable's path.
     let holds = |o: &location::Owner| location::is_within(url, &o.url);
@@ -223,10 +244,10 @@ pub async fn authorize_path(
                 format!("No external location found covering path '{url}'"),
             )
         })?;
-    let privilege = if write {
-        Privilege::WriteFiles
-    } else {
-        Privilege::ReadFiles
+    let privilege = match access {
+        PathAccess::Read => Privilege::ReadFiles,
+        PathAccess::Write => Privilege::WriteFiles,
+        PathAccess::CreateTable => Privilege::CreateExternalTable,
     };
     if state
         .authorizer

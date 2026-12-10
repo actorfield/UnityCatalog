@@ -276,6 +276,7 @@ mod tests {
             Privilege::Execute,
             Privilege::CreateVolume,
             Privilege::ReadVolume,
+            Privilege::WriteVolume,
             Privilege::CreateModel,
             Privilege::CreateExternalLocation,
             Privilege::ReadFiles,

@@ -574,10 +574,14 @@ async fn path_creds(rbac: &RbacApp, sub: &str, url: &str, op: &str) -> (StatusCo
     .await
 }
 
-/// Authorization passed; vending itself fails in tests (no STS).
+/// Authorization passed. Tests have no STS, so an authorized request ends
+/// exactly here; any other status is a broken route, not an authorization.
+fn is_authorized(r: &(StatusCode, Value)) -> bool {
+    r.0 == StatusCode::NOT_IMPLEMENTED && r.1["message"] == "AWS credential vending not configured"
+}
+
 fn assert_authorized(r: &(StatusCode, Value)) {
-    assert_ne!(r.0, StatusCode::FORBIDDEN, "{}", r.1);
-    assert_ne!(r.0, StatusCode::BAD_REQUEST, "{}", r.1);
+    assert!(is_authorized(r), "{} {}", r.0, r.1);
 }
 
 #[tokio::test]
@@ -648,6 +652,71 @@ async fn a_path_outside_any_securable_needs_the_files_privilege() {
     assert_denied(&r, "READ_FILES on external location 'root'");
     let (s, b) = path_creds(&rbac, MEMBER, "s3://bkt/free/../c", "READ").await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+}
+
+#[tokio::test]
+async fn path_operations_as_clients_send_them() {
+    // The Spark connector sends PATH_READ, PATH_READ_WRITE and
+    // PATH_CREATE_TABLE; they follow READ, READ_WRITE and CREATE_EXTERNAL_TABLE.
+    let rbac = setup().await;
+    for op in ["PATH_READ", "PATH_READ_WRITE", "PATH_CREATE_TABLE"] {
+        assert_eq!(
+            path_creds(&rbac, MEMBER, "s3://bkt/free/x", op).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    grant_on_root(&rbac, Privilege::ReadFiles).await;
+    assert_authorized(&path_creds(&rbac, MEMBER, "s3://bkt/free/x", "PATH_READ").await);
+    let r = path_creds(&rbac, MEMBER, "s3://bkt/free/x", "PATH_READ_WRITE").await;
+    assert_denied(&r, "WRITE_FILES on external location 'root'");
+    grant_on_root(&rbac, Privilege::WriteFiles).await;
+    assert_authorized(&path_creds(&rbac, MEMBER, "s3://bkt/free/x", "PATH_READ_WRITE").await);
+    // WRITE_FILES is not CREATE_EXTERNAL_TABLE.
+    let r = path_creds(&rbac, MEMBER, "s3://bkt/free/x", "PATH_CREATE_TABLE").await;
+    assert_denied(&r, "CREATE_EXTERNAL_TABLE on external location 'root'");
+    // A volume operation is not a path operation.
+    let (s, b) = path_creds(&rbac, MEMBER, "s3://bkt/free/x", "READ_VOLUME").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+}
+
+#[tokio::test]
+async fn path_create_table_needs_a_free_path_and_create_external_table() {
+    let rbac = setup().await;
+    grant_on_root(&rbac, Privilege::CreateExternalTable).await;
+    assert_authorized(&path_creds(&rbac, MEMBER, "s3://bkt/new/t", "PATH_CREATE_TABLE").await);
+    // CREATE_EXTERNAL_TABLE gives no read or write by path.
+    let r = path_creds(&rbac, MEMBER, "s3://bkt/new/t", "PATH_READ").await;
+    assert_denied(&r, "READ_FILES");
+
+    // MEMBER's own table: even its owner can't "create" over it, nor inside,
+    // nor above it.
+    let (s, b) = create_table(&rbac, MEMBER, "t", "s3://bkt/data/t").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    for url in ["s3://bkt/data/t", "s3://bkt/data/t/x", "s3://bkt/data"] {
+        let r = path_creds(&rbac, MEMBER, url, "PATH_CREATE_TABLE").await;
+        assert_denied(&r, "overlaps the location of a table");
+    }
+    // Nor in a storage root's managed area.
+    let r = path_creds(&rbac, MEMBER, "s3://bkt/c/schemas/x", "PATH_CREATE_TABLE").await;
+    assert_denied(&r, "overlaps the location of a catalog");
+}
+
+#[tokio::test]
+async fn path_operations_are_refused_on_the_other_credential_endpoints() {
+    let rbac = setup().await;
+    let id = admins_volume(&rbac).await;
+    for op in ["PATH_READ", "PATH_READ_WRITE", "PATH_CREATE_TABLE"] {
+        let (s, b) = rbac
+            .call(
+                ADMIN,
+                "POST",
+                &format!("{UC}/temporary-volume-credentials"),
+                Some(json!({"volume_id": id, "operation": op})),
+            )
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{op}: {b}");
+        assert_eq!(b["error_code"], "INVALID_ARGUMENT", "{op}: {b}");
+    }
 }
 
 // ── The claim is re-checked inside the commit ────────────────────────────────
@@ -778,10 +847,14 @@ async fn grant_on_volume(rbac: &RbacApp, sub: &str, privileges: &[&str]) {
 /// Whether `sub` may read and may write `c.a.v`, through volume credentials
 /// and through path credentials. The two must agree.
 async fn volume_access(rbac: &RbacApp, sub: &str, id: &str) -> (bool, bool) {
-    let allowed = |r: (StatusCode, Value)| match r.0 {
-        StatusCode::FORBIDDEN => false,
-        StatusCode::BAD_REQUEST => panic!("{}", r.1),
-        _ => true, // authorized; vending itself fails in tests (no STS)
+    let allowed = |r: (StatusCode, Value)| {
+        if is_authorized(&r) {
+            true
+        } else {
+            assert_eq!(r.0, StatusCode::FORBIDDEN, "{}", r.1);
+            assert_eq!(r.1["error_code"], "PERMISSION_DENIED", "{}", r.1);
+            false
+        }
     };
     let uri = format!("{UC}/temporary-volume-credentials");
     let creds = |op: &'static str| {
