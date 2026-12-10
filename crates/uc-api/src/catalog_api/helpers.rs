@@ -128,8 +128,18 @@ pub async fn remove_authorizations(state: &AppState, resource: Uuid) -> Result<(
     state.authorizer.remove_hierarchy_children(resource).await
 }
 
-/// Resolve a principal named in a request (an email, or an OIDC subject for
-/// principals that have none) to an existing user.
+/// How a user is named in every response: their email, else their
+/// `external_id` (the OIDC `sub`), else their name.
+pub fn principal_name(u: &uc_db::models::user::UserRow) -> String {
+    u.email
+        .clone()
+        .or_else(|| u.external_id.clone())
+        .unwrap_or_else(|| u.name.clone())
+}
+
+/// Resolve a principal named in a request to an existing user: by email,
+/// then by `external_id`. The one lookup `PATCH /permissions`,
+/// `GET /permissions?principal=` and owner transfer share.
 pub async fn resolve_principal(
     state: &AppState,
     name: &str,
@@ -140,6 +150,23 @@ pub async fn resolve_principal(
     user::get_by_external_id(&state.pool, name)
         .await?
         .ok_or_else(|| UcError::not_found("User", name))
+}
+
+/// [`resolve_principal`], for a grant: a name that matches no user is created
+/// as an `external_id`, so a service account can be granted before its first
+/// login, unless it is an email (contains `@`). An unknown email is refused
+/// with 404, so a typo fails instead of granting to nobody. Returns `None`
+/// for a name still to be created, so a caller can check every principal
+/// before writing anything.
+pub async fn resolve_grantee(
+    state: &AppState,
+    name: &str,
+) -> Result<Option<uc_db::models::user::UserRow>, UcError> {
+    match resolve_principal(state, name).await {
+        Ok(u) => Ok(Some(u)),
+        Err(e) if e.code == uc_errors::ErrorCode::NotFound && !name.contains('@') => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// A checked ownership transfer, applied with [`OwnerTransfer::apply`] once

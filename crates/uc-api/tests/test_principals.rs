@@ -80,6 +80,121 @@ fn names(assignments: &[Value]) -> Vec<&str> {
         .collect()
 }
 
+// ── One resolution for every route that names a principal ────────────────────
+
+#[tokio::test]
+async fn an_unknown_email_is_refused_and_nothing_in_the_request_is_applied() {
+    let app = setup().await;
+    let (s, b) = grant(
+        &app,
+        json!([
+            {"principal": "ann@x.test", "add": ["USE_CATALOG"], "remove": []},
+            {"principal": "bob@exmaple.test", "add": ["USE_CATALOG"], "remove": []},
+        ]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    assert!(
+        b["message"].as_str().unwrap().contains("bob@exmaple.test"),
+        "{b}"
+    );
+    assert!(user::get_by_email(&app.pool, "bob@exmaple.test")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        user::get_by_external_id(&app.pool, "bob@exmaple.test")
+            .await
+            .unwrap()
+            .is_none(),
+        "no principal created for the typo"
+    );
+    assert!(
+        !names(&grants(&app, None).await).contains(&"ann@x.test"),
+        "the valid change before it was not applied either"
+    );
+}
+
+#[tokio::test]
+async fn a_bad_privilege_anywhere_applies_nothing() {
+    let app = setup().await;
+    let (s, b) = grant(
+        &app,
+        json!([
+            {"principal": "ann@x.test", "add": ["USE_CATALOG"], "remove": []},
+            {"principal": "svc", "add": ["NOT_A_PRIVILEGE"], "remove": []},
+        ]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(!names(&grants(&app, None).await).contains(&"ann@x.test"));
+    assert!(user::get_by_external_id(&app.pool, "svc")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_service_account_may_be_granted_before_its_first_login() {
+    let app = setup().await;
+    let (s, b) = grant(
+        &app,
+        json!([{"principal": "system:serviceaccount:ns:sa", "add": ["USE_CATALOG"], "remove": []}]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    // Its first login lands on the row the grant created.
+    let created = user::get_by_external_id(&app.pool, "system:serviceaccount:ns:sa")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(app.user_id("system:serviceaccount:ns:sa").await, created.id);
+    ok(
+        &app,
+        "system:serviceaccount:ns:sa",
+        "GET",
+        &format!("{UC}/catalogs/c"),
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_empty_principal_is_refused() {
+    let app = setup().await;
+    let (s, b) = grant(
+        &app,
+        json!([{"principal": " ", "add": ["USE_CATALOG"], "remove": []}]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+}
+
+#[tokio::test]
+async fn principal_filter_resolves_like_a_grant_and_names_like_a_listing() {
+    let app = setup().await;
+    let (s, b) = grant(
+        &app,
+        json!([
+            {"principal": "ann-sub", "add": ["USE_CATALOG"], "remove": []},
+            {"principal": "svc", "add": ["USE_CATALOG"], "remove": []},
+        ]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    // A grant by external_id reaches the SCIM row: it's listed by email.
+    let all = grants(&app, None).await;
+    assert!(names(&all).contains(&"ann@x.test"), "{all:?}");
+    assert!(names(&all).contains(&"svc"), "{all:?}");
+    // The filter takes either name and answers with the listing's.
+    for by in ["ann@x.test", "ann-sub"] {
+        assert_eq!(names(&grants(&app, Some(by)).await), ["ann@x.test"], "{by}");
+    }
+    // An email-less principal is found by its external_id.
+    assert_eq!(names(&grants(&app, Some("svc")).await), ["svc"]);
+    assert!(grants(&app, Some("nobody")).await.is_empty());
+}
+
 // ── SCIM and OIDC meet on one row ────────────────────────────────────────────
 
 async fn scim_create(app: &RbacApp, body: Value) -> (StatusCode, Value) {
