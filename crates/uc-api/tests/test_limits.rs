@@ -25,10 +25,12 @@ fn small() -> Limits {
         max_columns: 2,
         max_column_name_bytes: 4,
         max_type_bytes: 8,
+        max_schema_bytes: 24,
         max_partition_columns: 1,
         max_storage_location_bytes: 12,
         max_routine_definition_bytes: 10,
         max_function_parameters: 2,
+        max_function_field_bytes: 8,
     }
 }
 
@@ -141,6 +143,22 @@ async fn table_columns() {
     c["comment"] = json!("123456789");
     let (s, b) = create_table(&app, "t6", json!({"columns": [c]})).await;
     assert_rejected(s, &b, "max-comment-bytes");
+}
+
+#[tokio::test]
+async fn table_schema_bytes() {
+    // Each column is name + type_text + type_json ("{}"): "ab" + 8 + 2 = 12,
+    // so two of them sit exactly on 24. One more byte of name is over, though
+    // every column is within its own limits.
+    let app = app().await;
+    let at = json!({"columns": [col("ab", "12345678", None), col("cd", "12345678", None)]});
+    let (s, b) = create_table(&app, "ok", at).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let over = json!({"columns": [col("ab", "12345678", None), col("cde", "12345678", None)]});
+    let (s, b) = create_table(&app, "bad", over).await;
+    assert_rejected(s, &b, "max-schema-bytes");
+    let (s, _) = get(&app, &format!("{UC}/tables/c.s.bad")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -269,6 +287,18 @@ async fn function_create_limits() {
                 f["properties"] = json!({"a": "", "b": "", "c": ""})
             }),
             "max-properties",
+        ),
+        (
+            function("f7", |f| f["specific_name"] = json!("123456789")),
+            "max-function-field-bytes",
+        ),
+        (
+            function("f8", |f| f["external_language"] = json!("123456789")),
+            "max-function-field-bytes",
+        ),
+        (
+            function("f9", |f| f["security_type"] = json!("123456789")),
+            "max-function-field-bytes",
         ),
     ];
     for (body, setting) in cases {

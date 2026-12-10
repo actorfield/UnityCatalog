@@ -115,6 +115,10 @@ struct LimitArgs {
     /// Bytes in a column's or parameter's type_text or type_json.
     #[arg(long, env = "UC_MAX_TYPE_BYTES", default_value_t = Limits::default().max_type_bytes)]
     max_type_bytes: usize,
+    /// A whole table schema: every column's name, types and comment, or the
+    /// serialized Delta schema.
+    #[arg(long, env = "UC_MAX_SCHEMA_BYTES", default_value_t = Limits::default().max_schema_bytes)]
+    max_schema_bytes: usize,
     /// Partition columns in one table.
     #[arg(long, env = "UC_MAX_PARTITION_COLUMNS", default_value_t = Limits::default().max_partition_columns)]
     max_partition_columns: usize,
@@ -127,6 +131,10 @@ struct LimitArgs {
     /// A function's input parameters, and its return parameters, each.
     #[arg(long, env = "UC_MAX_FUNCTION_PARAMETERS", default_value_t = Limits::default().max_function_parameters)]
     max_function_parameters: usize,
+    /// A function's specific_name, external_language, parameter_style,
+    /// sql_data_access and security_type, each.
+    #[arg(long, env = "UC_MAX_FUNCTION_FIELD_BYTES", default_value_t = Limits::default().max_function_field_bytes)]
+    max_function_field_bytes: usize,
 }
 
 impl From<LimitArgs> for Limits {
@@ -138,10 +146,12 @@ impl From<LimitArgs> for Limits {
             max_columns: a.max_columns,
             max_column_name_bytes: a.max_column_name_bytes,
             max_type_bytes: a.max_type_bytes,
+            max_schema_bytes: a.max_schema_bytes,
             max_partition_columns: a.max_partition_columns,
             max_storage_location_bytes: a.max_storage_location_bytes,
             max_routine_definition_bytes: a.max_routine_definition_bytes,
             max_function_parameters: a.max_function_parameters,
+            max_function_field_bytes: a.max_function_field_bytes,
         }
     }
 }

@@ -21,11 +21,18 @@ pub struct Limits {
     pub max_column_name_bytes: usize,
     /// A column's or parameter's type_text or type_json.
     pub max_type_bytes: usize,
+    /// A whole table schema: every column's name, types and comment on the
+    /// UC API, or the serialized schema on the Delta API (stored whole as the
+    /// `__delta_schema__` property).
+    pub max_schema_bytes: usize,
     pub max_partition_columns: usize,
     pub max_storage_location_bytes: usize,
     pub max_routine_definition_bytes: usize,
     /// Input parameters, and return parameters, each counted on their own.
     pub max_function_parameters: usize,
+    /// A function's short string fields: specific_name, external_language,
+    /// parameter_style, sql_data_access, security_type.
+    pub max_function_field_bytes: usize,
 }
 
 impl Default for Limits {
@@ -34,13 +41,15 @@ impl Default for Limits {
             max_comment_bytes: 64 * 1024,
             max_properties: 256,
             max_properties_bytes: 256 * 1024,
-            max_columns: 4096,
+            max_columns: 16 * 1024,
             max_column_name_bytes: 255,
-            max_type_bytes: 64 * 1024,
+            max_type_bytes: 1024 * 1024,
+            max_schema_bytes: 16 * 1024 * 1024,
             max_partition_columns: 128,
             max_storage_location_bytes: 2048,
             max_routine_definition_bytes: 1024 * 1024,
             max_function_parameters: 1024,
+            max_function_field_bytes: 255,
         }
     }
 }
@@ -139,11 +148,40 @@ impl Limits {
             self.type_text(&format!("{what} type_json"), c.type_json.as_deref())?;
             self.comment(&what, c.comment.as_deref())?;
         }
+        let len = |v: &Option<String>| v.as_deref().map_or(0, str::len);
+        let total: usize = columns
+            .iter()
+            .map(|c| c.name.len() + len(&c.type_text) + len(&c.type_json) + len(&c.comment))
+            .sum();
+        self.schema_bytes(total)?;
         self.partition_columns(
             columns
                 .iter()
                 .filter(|c| c.partition_index.is_some())
                 .count(),
+        )
+    }
+
+    fn schema_bytes(&self, total: usize) -> Result<(), UcError> {
+        if total > self.max_schema_bytes {
+            return Err(over(
+                "schema",
+                "bytes",
+                total,
+                self.max_schema_bytes,
+                "max-schema-bytes",
+            ));
+        }
+        Ok(())
+    }
+
+    /// A commit's file name, on the commits API: a path below the table.
+    pub fn commit_file_name(&self, file_name: Option<&str>) -> Result<(), UcError> {
+        bytes(
+            "commit file_name",
+            file_name,
+            self.max_storage_location_bytes,
+            "max-storage-location-bytes",
         )
     }
 
@@ -166,6 +204,7 @@ impl Limits {
                 let json = serde_json::to_string(f).unwrap_or_default();
                 self.type_text(&format!("column '{}' type", f.name), Some(&json))?;
             }
+            self.schema_bytes(serde_json::to_string(columns).unwrap_or_default().len())?;
         }
         if let Some(parts) = partition_columns {
             self.partition_columns(parts.len())?;
@@ -237,15 +276,30 @@ impl Limits {
             "max-routine-definition-bytes",
         )?;
         self.type_text("full_data_type", f.full_data_type.as_deref())?;
+        for (what, value) in [
+            ("specific_name", &f.specific_name),
+            ("external_language", &f.external_language),
+            ("parameter_style", &f.parameter_style),
+            ("sql_data_access", &f.sql_data_access),
+            ("security_type", &f.security_type),
+        ] {
+            bytes(
+                what,
+                value.as_deref(),
+                self.max_function_field_bytes,
+                "max-function-field-bytes",
+            )?;
+        }
         self.parameters("input parameters", f.input_params.as_ref())?;
         self.parameters("return parameters", f.return_params.as_ref())
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use uc_openapi::delta::DeltaStructField;
 
     fn small() -> Limits {
         Limits {
@@ -294,5 +348,82 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    fn field(name: &str) -> DeltaStructField {
+        serde_json::from_value(serde_json::json!(
+            {"name": name, "type": "integer", "nullable": true}
+        ))
+        .unwrap()
+    }
+
+    fn schema(names: &[&str]) -> DeltaStructType {
+        DeltaStructType {
+            type_tag: "struct".into(),
+            fields: names.iter().map(|n| field(n)).collect(),
+        }
+    }
+
+    #[test]
+    fn delta_schema_bytes_at_limit_passes_and_one_over_fails() {
+        let s = schema(&["a", "b"]);
+        let exact = serde_json::to_string(&s).unwrap().len();
+        let l = Limits {
+            max_schema_bytes: exact,
+            ..Limits::default()
+        };
+        assert!(l.delta_columns(Some(&s), None).is_ok());
+        let l = Limits {
+            max_schema_bytes: exact - 1,
+            ..Limits::default()
+        };
+        let err = l.delta_columns(Some(&s), None).unwrap_err();
+        assert!(err.message.contains("max-schema-bytes"), "{}", err.message);
+    }
+
+    #[test]
+    fn delta_field_type_bytes_at_limit_passes_and_one_over_fails() {
+        let s = schema(&["a"]);
+        let exact = serde_json::to_string(&s.fields[0]).unwrap().len();
+        let l = Limits {
+            max_type_bytes: exact,
+            ..Limits::default()
+        };
+        assert!(l.delta_columns(Some(&s), None).is_ok());
+        let l = Limits {
+            max_type_bytes: exact - 1,
+            ..Limits::default()
+        };
+        let err = l.delta_columns(Some(&s), None).unwrap_err();
+        assert!(err.message.contains("max-type-bytes"), "{}", err.message);
+    }
+
+    #[test]
+    fn delta_set_columns_is_checked_like_create() {
+        let l = Limits {
+            max_columns: 1,
+            max_column_name_bytes: 2,
+            ..Limits::default()
+        };
+        let set = |s: DeltaStructType| DeltaTableUpdate::SetColumns { columns: s };
+        assert!(l.delta_update(&set(schema(&["ab"]))).is_ok());
+        let err = l.delta_update(&set(schema(&["a", "b"]))).unwrap_err();
+        assert!(err.message.contains("max-columns"), "{}", err.message);
+        let err = l.delta_update(&set(schema(&["abc"]))).unwrap_err();
+        assert!(
+            err.message.contains("max-column-name-bytes"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn defaults_fit_a_wide_nested_table() {
+        // 10,000 columns, and one struct column whose serialized type is
+        // 512 KiB: within the defaults.
+        let l = Limits::default();
+        assert!(10_000 <= l.max_columns);
+        assert!(512 * 1024 <= l.max_type_bytes);
+        assert!(10_000 * 1024 <= l.max_schema_bytes);
     }
 }
