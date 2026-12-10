@@ -1,3 +1,4 @@
+use crate::catalog_api::helpers::require_metastore_admin;
 use crate::state::AppState;
 use axum::{
     extract::{Path, Query, State},
@@ -20,8 +21,11 @@ pub struct ListParams {
 
 pub async fn create_user(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Json(req): Json<UserResource>,
 ) -> Result<Json<UserResource>, UcError> {
+    // As upstream, managing users is for the metastore admin alone.
+    require_metastore_admin(&state, &claims).await?;
     let id = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp_millis();
     let email_from_list = req
@@ -57,8 +61,11 @@ pub async fn create_user(
 
 pub async fn list_users(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Query(params): Query<ListParams>,
 ) -> Result<Json<UserResourceList>, UcError> {
+    // As upstream, managing users is for the metastore admin alone.
+    require_metastore_admin(&state, &claims).await?;
     let max = params.count.unwrap_or(50) as i64;
     let (rows, _) = user::list(&state.pool, None, max).await?;
     let resources = rows
@@ -85,8 +92,11 @@ pub async fn list_users(
 
 pub async fn get_user(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path(id): Path<String>,
 ) -> Result<Json<UserResource>, UcError> {
+    // As upstream, managing users is for the metastore admin alone.
+    require_metastore_admin(&state, &claims).await?;
     let uid: Uuid = id
         .parse()
         .map_err(|_| UcError::invalid_argument("invalid user id"))?;
@@ -104,23 +114,29 @@ pub async fn get_user(
 
 pub async fn update_user(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path(id): Path<String>,
     Json(req): Json<UserResource>,
 ) -> Result<Json<UserResource>, UcError> {
+    // As upstream, managing users is for the metastore admin alone.
+    require_metastore_admin(&state, &claims).await?;
     let uid: Uuid = id
         .parse()
         .map_err(|_| UcError::invalid_argument("invalid user id"))?;
-    let state_str = if req.active.unwrap_or(true) {
-        "ENABLED"
-    } else {
-        "DISABLED"
-    };
+    // A PUT that leaves `active` out leaves the state alone: it used to
+    // re-enable a disabled user.
+    let state_str = req
+        .active
+        .map(|active| if active { "ENABLED" } else { "DISABLED" });
+    if state_str == Some("DISABLED") {
+        refuse_disabling_an_admin(&state, uid).await?;
+    }
     let row = user::update(
         &state.pool,
         uid,
         Some(&req.user_name),
         None,
-        Some(state_str),
+        state_str,
         chrono::Utc::now().timestamp_millis(),
     )
     .await?;
@@ -135,22 +151,54 @@ pub async fn update_user(
     }))
 }
 
+/// As for delete: a disabled metastore admin would leave no one able to
+/// manage the catalog, the caller included when it disables itself.
+async fn refuse_disabling_an_admin(state: &AppState, uid: Uuid) -> Result<(), UcError> {
+    if state.auth_enabled
+        && state
+            .authorizer
+            .authorize(uid, state.metastore_id, uc_types::Privilege::Owner)
+            .await?
+    {
+        return Err(UcError::invalid_argument(
+            "cannot disable a metastore admin",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn delete_user(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, UcError> {
+    // As upstream, managing users is for the metastore admin alone.
+    require_metastore_admin(&state, &claims).await?;
     let uid: Uuid = id
         .parse()
         .map_err(|_| UcError::invalid_argument("invalid user id"))?;
+    // As upstream: removing the metastore admin would leave no one able to
+    // manage the catalog.
+    if state.auth_enabled
+        && state
+            .authorizer
+            .authorize(uid, state.metastore_id, uc_types::Privilege::Owner)
+            .await?
+    {
+        return Err(UcError::invalid_argument("cannot delete a metastore admin"));
+    }
     user::delete(&state.pool, uid).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn patch_user(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path(id): Path<String>,
     Json(req): Json<ScimPatchOp>,
 ) -> Result<Json<UserResource>, UcError> {
+    // As upstream, managing users is for the metastore admin alone.
+    require_metastore_admin(&state, &claims).await?;
     let uid: Uuid = id
         .parse()
         .map_err(|_| UcError::invalid_argument("invalid user id"))?;
@@ -172,6 +220,9 @@ pub async fn patch_user(
                 }
             }
         }
+    }
+    if new_state.as_deref() == Some("DISABLED") {
+        refuse_disabling_an_admin(&state, uid).await?;
     }
     let row = user::update(
         &state.pool,
@@ -197,12 +248,11 @@ pub async fn get_me(
     State(state): State<AppState>,
     Extension(claims): Extension<Arc<UcClaims>>,
 ) -> Result<Json<UserResource>, UcError> {
-    // Try DB lookup first (email, then external_id for OIDC-mapped principals);
-    // if no-auth mode and user doesn't exist, return synthetic response
-    let found = match user::get_by_email(&state.pool, &claims.sub).await? {
-        Some(u) => Some(u),
-        None => user::get_by_external_id(&state.pool, &claims.sub).await?,
-    };
+    // The authenticated row; with auth disabled, a synthetic response if
+    // `sub` names no user.
+    let found = crate::catalog_api::helpers::get_user(&state, &claims)
+        .await
+        .ok();
     match found {
         Some(user) => Ok(Json(UserResource {
             id: Some(user.id.to_string()),
@@ -224,51 +274,4 @@ pub async fn get_me(
         })),
         None => Err(UcError::not_found("User", &claims.sub)),
     }
-}
-
-pub async fn patch_me(
-    State(state): State<AppState>,
-    Extension(claims): Extension<Arc<UcClaims>>,
-    Json(req): Json<ScimPatchOp>,
-) -> Result<Json<UserResource>, UcError> {
-    // Apply SCIM PATCH to the current user (email, then external_id for OIDC-mapped principals)
-    let found = match user::get_by_email(&state.pool, &claims.sub).await? {
-        Some(u) => Some(u),
-        None => user::get_by_external_id(&state.pool, &claims.sub).await?,
-    };
-    if let Some(user) = found {
-        let mut new_state: Option<String> = None;
-        for op in &req.operations {
-            if op.op.to_lowercase() == "replace" {
-                if let Some(ref val) = op.value {
-                    if let Some(active) = val.get("active").and_then(|v| v.as_bool()) {
-                        new_state = Some(if active {
-                            "ENABLED".into()
-                        } else {
-                            "DISABLED".into()
-                        });
-                    }
-                }
-            }
-        }
-        let updated = user::update(
-            &state.pool,
-            user.id,
-            None,
-            None,
-            new_state.as_deref(),
-            chrono::Utc::now().timestamp_millis(),
-        )
-        .await?;
-        return Ok(Json(UserResource {
-            id: Some(updated.id.to_string()),
-            user_name: updated.name.clone(),
-            display_name: None,
-            emails: None,
-            name: None,
-            active: Some(updated.is_enabled()),
-            external_id: updated.external_id,
-        }));
-    }
-    Err(UcError::not_found("User", &claims.sub))
 }

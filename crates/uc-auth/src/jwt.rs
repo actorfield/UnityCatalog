@@ -18,6 +18,11 @@ pub struct UcClaims {
     pub jti: String,
     /// Token type: ACCESS or SERVICE
     pub token_type: TokenType,
+    /// The `uc_users` row the auth middleware authenticated. Handlers act as
+    /// this row; resolving the caller again from `sub` could find another
+    /// one. `None` only when authorization is disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<uuid::Uuid>,
 }
 
 // ── OIDC / external JWKS validation ──────────────────────────────────────────

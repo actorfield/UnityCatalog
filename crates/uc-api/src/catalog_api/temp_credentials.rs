@@ -1,4 +1,8 @@
-use crate::{catalog_api::helpers::get_user, state::AppState};
+use crate::{
+    catalog_api::helpers::{can_write_volume, get_user, require_caller},
+    catalog_api::locations::{authorize_path, validate_location, PathAccess},
+    state::AppState,
+};
 use axum::{extract::State, Extension, Json};
 use std::sync::Arc;
 use uc_auth::UcClaims;
@@ -17,9 +21,10 @@ pub async fn table_credentials(
     Json(req): Json<GenerateTemporaryTableCredential>,
 ) -> Result<Json<TemporaryCredentials>, UcError> {
     let table = table::get_by_id(&state.pool, req.table_id).await?;
+    refuse_path_operation(&req.operation)?;
 
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         let priv_needed = match req.operation {
             uc_openapi::catalog::CredentialOperation::Read => Privilege::Select,
             _ => Privilege::Modify,
@@ -52,18 +57,21 @@ pub async fn volume_credentials(
     Json(req): Json<GenerateTemporaryVolumeCredential>,
 ) -> Result<Json<TemporaryCredentials>, UcError> {
     let volume = volume::get_by_id(&state.pool, req.volume_id).await?;
+    refuse_path_operation(&req.operation)?;
 
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
-        let priv_needed = match req.operation {
-            uc_openapi::catalog::CredentialOperation::ReadVolume => Privilege::ReadVolume,
-            _ => Privilege::Owner,
+        let user = get_user(&state, &claims).await?;
+        let allowed = match req.operation {
+            uc_openapi::catalog::CredentialOperation::ReadVolume => {
+                state
+                    .authorizer
+                    .authorize(user.id, volume.id, Privilege::ReadVolume)
+                    .await?
+            }
+            // READ_VOLUME and WRITE_VOLUME (or OWNER, which implies both).
+            _ => can_write_volume(&state, user.id, volume.id).await?,
         };
-        if !state
-            .authorizer
-            .authorize(user.id, volume.id, priv_needed)
-            .await?
-        {
+        if !allowed {
             return Err(UcError::permission_denied(
                 "Insufficient privileges on volume",
             ));
@@ -77,10 +85,11 @@ pub async fn volume_credentials(
 
 pub async fn model_version_credentials(
     State(state): State<AppState>,
-    Extension(_claims): Extension<Arc<UcClaims>>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Json(req): Json<GenerateTemporaryModelVersionCredential>,
 ) -> Result<Json<TemporaryCredentials>, UcError> {
     use uc_db::repos::{model, schema};
+    refuse_path_operation(&req.operation)?;
     let schema = schema::get_by_full_name(&state.pool, &req.catalog_name, &req.schema_name).await?;
     let model =
         model::get_model_by_schema_and_name(&state.pool, schema.id, &req.model_name).await?;
@@ -92,51 +101,75 @@ pub async fn model_version_credentials(
             format!("Model version {} is out of range", req.version),
         )
     })?;
+    let op = to_internal_op(&req.operation);
+    let write = matches!(op, CredentialOperation::ReadWrite);
+    // As upstream: EXECUTE to read; to write, CREATE_MODEL_VERSION, which
+    // doesn't exist here yet, so the owner.
+    let needed = if write {
+        Privilege::Owner
+    } else {
+        Privilege::Execute
+    };
+    require_caller(&state, &claims, model.id, &[needed]).await?;
     let version = model::get_version(&state.pool, model.id, requested).await?;
+    // As upstream: write only while the version is being registered, read
+    // only once it is ready.
+    let status = version
+        .status
+        .as_deref()
+        .unwrap_or("MODEL_VERSION_STATUS_UNKNOWN");
+    let allowed = if write {
+        status == "PENDING_REGISTRATION"
+    } else {
+        status == "READY"
+    };
+    if !allowed {
+        return Err(UcError::invalid_argument(format!(
+            "cannot request {} credentials on a model version with status {status}",
+            if write { "read/write" } else { "read" }
+        )));
+    }
     let url = version.url.or(model.url).unwrap_or_default();
-    let ctx = build_ctx(&url, to_internal_op(&req.operation), None, &state).await?;
+    let ctx = build_ctx(&url, op, None, &state).await?;
     Ok(Json(state.credential_vendor.vend(&ctx).await?))
 }
 
-/// Fix for issue #1160: authorize against the matched external location's privilege
-/// (READ_FILES / WRITE_FILES), NOT OWNER on metastore (which was too restrictive in Java).
+/// Credentials for a path: see `locations::authorize_path`.
 pub async fn path_credentials(
     State(state): State<AppState>,
     Extension(claims): Extension<Arc<UcClaims>>,
     Json(req): Json<GenerateTemporaryPathCredential>,
 ) -> Result<Json<TemporaryCredentials>, UcError> {
+    validate_location(&req.url)?;
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
-
-        // Find the external location whose URL is a prefix of the requested path
-        let ext_loc = external_location::find_by_path_prefix(&state.pool, &req.url)
-            .await?
-            .ok_or_else(|| {
-                UcError::new(
-                    ErrorCode::NotFound,
-                    format!("No external location found covering path '{}'", req.url),
-                )
-            })?;
-
-        // Require READ_FILES or WRITE_FILES on the external location (not OWNER on metastore)
-        let required = match req.operation {
-            uc_openapi::catalog::CredentialOperation::Read => Privilege::ReadFiles,
-            _ => Privilege::WriteFiles,
+        let user = get_user(&state, &claims).await?;
+        use uc_openapi::catalog::CredentialOperation as Op;
+        let access = match req.operation {
+            Op::Read | Op::PathRead => PathAccess::Read,
+            Op::ReadWrite | Op::PathReadWrite => PathAccess::Write,
+            Op::PathCreateTable => PathAccess::CreateTable,
+            _ => {
+                return Err(UcError::invalid_argument(
+                    "a path operation is one of READ, READ_WRITE, PATH_READ, PATH_READ_WRITE, PATH_CREATE_TABLE",
+                ))
+            }
         };
-        if !state
-            .authorizer
-            .authorize(user.id, ext_loc.id, required)
-            .await?
-        {
-            return Err(UcError::permission_denied(format!(
-                "Insufficient privileges on external location '{}'",
-                ext_loc.name
-            )));
-        }
+        authorize_path(&state, user.id, &req.url, access).await?;
     }
 
     let ctx = build_ctx(&req.url, to_internal_op(&req.operation), None, &state).await?;
     Ok(Json(state.credential_vendor.vend(&ctx).await?))
+}
+
+/// The PATH_* operations are for temporary-path-credentials only.
+fn refuse_path_operation(op: &uc_openapi::catalog::CredentialOperation) -> Result<(), UcError> {
+    use uc_openapi::catalog::CredentialOperation as Op;
+    match op {
+        Op::PathRead | Op::PathReadWrite | Op::PathCreateTable => Err(UcError::invalid_argument(
+            "PATH_READ, PATH_READ_WRITE and PATH_CREATE_TABLE are only for temporary-path-credentials",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Maps the public, per-resource-type openapi operation enum (which distinguishes
@@ -147,10 +180,14 @@ pub async fn path_credentials(
 fn to_internal_op(op: &uc_openapi::catalog::CredentialOperation) -> CredentialOperation {
     use uc_openapi::catalog::CredentialOperation as Op;
     match op {
-        Op::Read | Op::ReadVolume | Op::ReadModelVersion => CredentialOperation::Read,
-        Op::ReadWrite | Op::WriteVolume | Op::ReadWriteModelVersion => {
-            CredentialOperation::ReadWrite
+        Op::Read | Op::ReadVolume | Op::ReadModelVersion | Op::PathRead => {
+            CredentialOperation::Read
         }
+        Op::ReadWrite
+        | Op::WriteVolume
+        | Op::ReadWriteModelVersion
+        | Op::PathReadWrite
+        | Op::PathCreateTable => CredentialOperation::ReadWrite,
     }
 }
 

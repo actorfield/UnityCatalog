@@ -151,7 +151,7 @@ pub async fn update(
     let resource_id = resolve_resource_id(&state, &securable_type, &full_name).await?;
 
     if state.auth_enabled {
-        let caller = get_user(&state, &claims.sub).await?;
+        let caller = get_user(&state, &claims).await?;
         // Only an OWNER may manage a securable's grants (Databricks delegation:
         // "only the owner can grant"). OWNER cascades through the object
         // hierarchy, so a catalog/schema owner can grant on children. Metastore

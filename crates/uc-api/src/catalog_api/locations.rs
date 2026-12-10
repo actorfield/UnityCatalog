@@ -1,0 +1,316 @@
+//! Checks on a storage path a caller asks a securable to use.
+//!
+//! A table, volume, model or storage root that names its own location gets
+//! credentials vended for that location later. So the location is checked when
+//! it is set, as upstream does: it must not overlap another securable's data,
+//! and the caller needs a privilege on the external location that covers it.
+//! That holds for the metastore admin too.
+
+use std::sync::Arc;
+
+use uc_auth::UcClaims;
+use uc_db::repos::{external_location, location};
+use uc_errors::{ErrorCode, UcError};
+use uc_types::Privilege;
+use uuid::Uuid;
+
+use super::helpers::get_user;
+use crate::state::AppState;
+
+/// What the location is for, which decides the privilege needed on the
+/// external location that covers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocationUse {
+    /// An external table's `storage_location`.
+    Table,
+    /// A volume's `storage_location`.
+    Volume,
+    /// A catalog's or schema's `storage_root`.
+    StorageRoot,
+}
+
+impl LocationUse {
+    fn privilege(self) -> Privilege {
+        match self {
+            Self::Table => Privilege::CreateExternalTable,
+            Self::Volume => Privilege::CreateExternalVolume,
+            Self::StorageRoot => Privilege::CreateManagedStorage,
+        }
+    }
+}
+
+/// Reject paths whose meaning could change between here and the object store:
+/// `.` or `..` segments, empty segments, a query or fragment, percent-escapes
+/// (Hadoop decodes `%2F` into a `/`), `*` and `$` (an S3 policy wildcard and
+/// variable), backslashes and control characters.
+pub fn validate_location(url: &str) -> Result<(), UcError> {
+    let bad = |why: &str| {
+        Err(UcError::invalid_argument(format!(
+            "storage location '{url}' is not valid: {why}"
+        )))
+    };
+    if url.trim().is_empty() {
+        return bad("it is empty");
+    }
+    if url.chars().any(|c| c.is_control() || c == '\\') {
+        return bad("it contains a backslash or a control character");
+    }
+    if url.contains(['?', '#']) {
+        return bad("it contains a query or fragment");
+    }
+    if url.contains('%') {
+        return bad("it contains a percent-escape");
+    }
+    // In an S3 policy `*` is a wildcard and `$` starts a variable: a location
+    // `<prefix>/*` would be vended as everything under `<prefix>`.
+    if url.contains(['*', '$']) {
+        return bad("it contains '*' or '$'");
+    }
+    // After "scheme://" comes the authority (bucket), which may be empty for
+    // file:///; then the path. Without a scheme it's a plain path.
+    let path = match url.split_once("://") {
+        Some((_, rest)) => rest.split_once('/').map_or("", |(_, p)| p),
+        None => url.strip_prefix('/').unwrap_or(url),
+    };
+    let segments: Vec<&str> = path.split('/').collect();
+    for (i, seg) in segments.iter().enumerate() {
+        let last = i + 1 == segments.len();
+        if seg.is_empty() && !last {
+            return bad("it has an empty path segment");
+        }
+        if *seg == "." || *seg == ".." {
+            return bad("it has a '.' or '..' segment");
+        }
+    }
+    Ok(())
+}
+
+/// Check a location a caller asks a securable to use. See the module docs.
+///
+/// Without authorization only the syntax is checked, as upstream skips its
+/// authorization expressions then.
+pub async fn authorize_location(
+    state: &AppState,
+    claims: &Arc<UcClaims>,
+    url: &str,
+    usage: LocationUse,
+) -> Result<(), UcError> {
+    validate_location(url)?;
+    if !state.auth_enabled {
+        return Ok(());
+    }
+
+    // Checked again inside the commit (see [`claim`]); this early check
+    // reports the conflict before any other work.
+    location::check_claim_now(&state.pool, url).await?;
+
+    // No exception for the metastore admin: it holds these privileges like
+    // anyone else, by grant.
+    let user = get_user(state, claims).await?;
+    match external_location::find_by_path_prefix(&state.pool, url).await? {
+        Some(loc) => {
+            let privilege = usage.privilege();
+            // OWNER and ALL_PRIVILEGES imply the specific privilege.
+            if state
+                .authorizer
+                .authorize(user.id, loc.id, privilege.clone())
+                .await?
+            {
+                Ok(())
+            } else {
+                Err(UcError::permission_denied(format!(
+                    "{} on external location '{}' is required to use '{url}'",
+                    privilege.as_casbin_str(),
+                    loc.name
+                )))
+            }
+        }
+        // A storage root must sit under an external location, or the server
+        // could vend nothing for the tables created under it.
+        None if usage == LocationUse::StorageRoot => Err(UcError::permission_denied(format!(
+            "storage root '{url}' is not under any external location"
+        ))),
+        // As upstream: a table or volume outside every external location is
+        // allowed. No credential can be vended for it (there is no role).
+        None => Ok(()),
+    }
+}
+
+/// What path credentials are for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathAccess {
+    Read,
+    Write,
+    CreateTable,
+}
+
+/// Authorize path credentials for `url`, as upstream does: if a securable
+/// holds the path, its own privilege decides (the privilege its own credential
+/// endpoint asks for); only a path no securable holds falls back to
+/// READ_FILES / WRITE_FILES on the external location covering it. A path that
+/// contains a securable, or lies in a storage root's managed area outside any
+/// securable, is refused: it would reach data the securables' privileges guard.
+///
+/// `PathAccess::CreateTable` is for a table that doesn't exist yet: the path
+/// must not overlap any securable, and the caller needs CREATE_EXTERNAL_TABLE
+/// on the external location covering it, as upstream.
+pub async fn authorize_path(
+    state: &AppState,
+    user_id: Uuid,
+    url: &str,
+    access: PathAccess,
+) -> Result<(), UcError> {
+    let owners = location::find_overlapping(&state.pool, url).await;
+    if access == PathAccess::CreateTable {
+        if let Some(o) = owners.first() {
+            return Err(UcError::permission_denied(format!(
+                "path '{url}' overlaps the location of a {} ('{}')",
+                o.kind, o.url
+            )));
+        }
+    }
+    let write = access != PathAccess::Read;
+    let is_area = |o: &location::Owner| matches!(o.kind, "catalog" | "schema");
+    // `url` is at or below the securable's path.
+    let holds = |o: &location::Owner| location::is_within(url, &o.url);
+    // `url` is the managed area itself, which holds every managed securable.
+    let is_whole_area = |o: &location::Owner| is_area(o) && location::is_within(&o.url, url);
+
+    if let Some(o) = owners.iter().find(|o| !holds(o) || is_whole_area(o)) {
+        return Err(UcError::permission_denied(format!(
+            "path '{url}' contains the location of a {} ('{}'); request that securable's credentials instead",
+            o.kind, o.url
+        )));
+    }
+    // The most specific securable holding the path.
+    let holder = owners
+        .iter()
+        .filter(|o| !is_area(o))
+        .max_by_key(|o| o.url.trim_end_matches('/').len());
+    if let Some(o) = holder {
+        let (privilege, what) = match (o.kind, write) {
+            ("table", false) => (Privilege::Select, "table"),
+            ("table", true) => (Privilege::Modify, "table"),
+            ("volume", false) => (Privilege::ReadVolume, "volume"),
+            ("volume", true) => (Privilege::WriteVolume, "volume"),
+            ("registered model", false) => (Privilege::Execute, "registered model"),
+            ("registered model", true) => (Privilege::Owner, "registered model"),
+            // A staging table's credentials come from its own endpoint, for
+            // its creator only.
+            _ => {
+                return Err(UcError::permission_denied(format!(
+                    "path '{url}' is in the location of a {}; request its credentials instead",
+                    o.kind
+                )))
+            }
+        };
+        // A volume write needs READ_VOLUME too, as upstream (OWNER implies
+        // both).
+        let volume_write = (o.kind, write) == ("volume", true);
+        let allowed = if volume_write {
+            super::helpers::can_write_volume(state, user_id, o.id).await?
+        } else {
+            state
+                .authorizer
+                .authorize(user_id, o.id, privilege.clone())
+                .await?
+        };
+        let needed = if volume_write {
+            "READ_VOLUME and WRITE_VOLUME"
+        } else {
+            privilege.as_casbin_str()
+        };
+        return if allowed {
+            Ok(())
+        } else {
+            Err(UcError::permission_denied(format!(
+                "{needed} on the {what} at '{}' is required for path '{url}'",
+                o.url
+            )))
+        };
+    }
+    if let Some(o) = owners.iter().find(|o| is_area(o)) {
+        return Err(UcError::permission_denied(format!(
+            "path '{url}' is in the managed storage of a {} ('{}')",
+            o.kind, o.url
+        )));
+    }
+
+    let loc = external_location::find_by_path_prefix(&state.pool, url)
+        .await?
+        .ok_or_else(|| {
+            UcError::new(
+                ErrorCode::NotFound,
+                format!("No external location found covering path '{url}'"),
+            )
+        })?;
+    let privilege = match access {
+        PathAccess::Read => Privilege::ReadFiles,
+        PathAccess::Write => Privilege::WriteFiles,
+        PathAccess::CreateTable => Privilege::CreateExternalTable,
+    };
+    if state
+        .authorizer
+        .authorize(user_id, loc.id, privilege.clone())
+        .await?
+    {
+        Ok(())
+    } else {
+        Err(UcError::permission_denied(format!(
+            "{} on external location '{}' is required for path '{url}'",
+            privilege.as_casbin_str(),
+            loc.name
+        )))
+    }
+}
+
+/// The location to re-check inside the store commit that creates the
+/// securable, so two concurrent creates cannot both claim one path. `None`
+/// when authorization is off, where only the syntax is checked.
+pub fn claim<'a>(state: &AppState, url: Option<&'a str>) -> Option<&'a str> {
+    url.filter(|_| state.auth_enabled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_ordinary_locations() {
+        for ok in [
+            "s3://bucket/org/x",
+            "s3://bucket/org/x/",
+            "s3://bucket",
+            "file:///tmp/x",
+            "/tmp/x",
+            "abfss://c@acct.dfs.core.windows.net/a/b",
+        ] {
+            assert!(validate_location(ok).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn rejects_paths_that_could_be_reinterpreted() {
+        for bad in [
+            "",
+            "s3://bucket/org/../other/x",
+            "s3://bucket/org/./x",
+            "s3://bucket/..",
+            "s3://bucket//other",
+            "s3://bucket/org//x",
+            "s3://bucket/org/x?y=1",
+            "s3://bucket/org/x#y",
+            "s3://bucket/org\\..\\other",
+            "s3://bucket/org/\nx",
+            "/tmp/../etc",
+            "s3://bucket/org/t%2F..%2Fother",
+            "s3://bucket/org/t%2fx",
+            "s3://bucket/org/*",
+            "s3://bucket/org/t*",
+            "s3://bucket/org/${aws:username}",
+            "s3://bucket/org/$x",
+        ] {
+            assert!(validate_location(bad).is_err(), "{bad:?}");
+        }
+    }
+}

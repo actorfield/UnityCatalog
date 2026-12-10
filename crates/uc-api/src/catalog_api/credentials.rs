@@ -27,7 +27,7 @@ pub async fn create(
     Json(req): Json<CreateCredentialRequest>,
 ) -> Result<Json<CredentialInfo>, UcError> {
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(
             &state,
             user.id,
@@ -54,7 +54,7 @@ pub async fn create(
     };
     let created = credential::create(&state.pool, &row).await?;
     if state.auth_enabled {
-        if let Ok(user) = get_user(&state, &claims.sub).await {
+        if let Ok(user) = get_user(&state, &claims).await {
             state
                 .authorizer
                 .grant(user.id, id, Privilege::Owner)
@@ -70,7 +70,7 @@ pub async fn list(
     Query(params): Query<ListParams>,
 ) -> Result<Json<ListCredentialsResponse>, UcError> {
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(
             &state,
             user.id,
@@ -102,7 +102,7 @@ pub async fn get(
 ) -> Result<Json<CredentialInfo>, UcError> {
     let row = credential::get_by_name(&state.pool, &name).await?;
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(
             &state,
             user.id,
@@ -122,7 +122,7 @@ pub async fn update(
 ) -> Result<Json<CredentialInfo>, UcError> {
     let existing = credential::get_by_name(&state.pool, &name).await?;
     if state.auth_enabled {
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(&state, user.id, existing.id, Privilege::Owner).await?;
     }
     let effective_name = req.new_name.as_deref().unwrap_or(&name);
@@ -153,7 +153,7 @@ pub async fn delete(
 ) -> Result<StatusCode, UcError> {
     if state.auth_enabled {
         let existing = credential::get_by_name(&state.pool, &name).await?;
-        let user = get_user(&state, &claims.sub).await?;
+        let user = get_user(&state, &claims).await?;
         require(&state, user.id, existing.id, Privilege::Owner).await?;
     }
     credential::delete(&state.pool, &name).await?;

@@ -199,3 +199,126 @@ pub async fn get_bearer(app: &Router, uri: &str, token: &str) -> (StatusCode, Va
     let json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     (status, json)
 }
+
+/// Send a request with a Bearer token and an optional JSON body.
+pub async fn send_bearer(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(match body {
+            Some(b) => Body::from(serde_json::to_vec(&b).unwrap()),
+            None => Body::empty(),
+        })
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, json)
+}
+
+/// An app with auth enabled and the real casbin authorizer, so permission
+/// checks are enforced. `admin` is the metastore admin (OWNER on the
+/// metastore); any other subject is provisioned, with no grants, on its first
+/// request. Mint tokens with [`RbacApp::token`].
+pub struct RbacApp {
+    pub app: Router,
+    pub pool: AnyPool,
+    pub authorizer: Arc<uc_auth::UcAuthorizer>,
+    pub metastore_id: uuid::Uuid,
+}
+
+const RBAC_SECRET: &[u8] = b"rbac-test-secret-at-least-32-bytes!!";
+const RBAC_ISSUER: &str = "https://issuer.rbac.test";
+pub const ADMIN: &str = "admin";
+
+impl RbacApp {
+    pub async fn new() -> Self {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let pool = AnyPool::open(Arc::new(MemoryLog::new()))
+            .await
+            .expect("in-memory log store");
+        let metastore = uc_db::repos::metastore::get_or_init(&pool, "rbac-metastore")
+            .await
+            .expect("metastore init");
+        let authorizer = Arc::new(
+            uc_auth::UcAuthorizer::new_in_memory()
+                .await
+                .expect("authorizer"),
+        );
+        let admin = uc_db::repos::user::find_or_create_by_external_id(&pool, ADMIN)
+            .await
+            .expect("admin user");
+        authorizer
+            .init_admin(admin.id, metastore.id)
+            .await
+            .expect("admin grant");
+
+        let jwks = serde_json::from_value(serde_json::json!({
+            "keys": [{ "kty": "oct", "k": URL_SAFE_NO_PAD.encode(RBAC_SECRET), "alg": "HS256" }]
+        }))
+        .unwrap();
+        let oidc = Arc::new(OidcConfig {
+            issuer: RBAC_ISSUER.to_string(),
+            jwks,
+        });
+        let config_dir =
+            std::env::temp_dir().join(format!("uc_rbac_test_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&config_dir).expect("create config dir");
+        let state = AppState::new(
+            pool.clone(),
+            authorizer.clone(),
+            CloudCredentialVendor::new(),
+            metastore.id,
+            true,
+            config_dir,
+            Some(oidc),
+        );
+        // Exactly what the server serves.
+        let app = uc_api::api_router(state);
+        Self {
+            app,
+            pool,
+            authorizer,
+            metastore_id: metastore.id,
+        }
+    }
+
+    pub fn token(sub: &str) -> String {
+        use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+        let now = chrono::Utc::now().timestamp();
+        encode(
+            &Header::new(Algorithm::HS256),
+            &serde_json::json!({ "sub": sub, "iss": RBAC_ISSUER, "iat": now, "exp": now + 3600 }),
+            &EncodingKey::from_secret(RBAC_SECRET),
+        )
+        .unwrap()
+    }
+
+    /// Call the API as `sub`.
+    pub async fn call(
+        &self,
+        sub: &str,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        send_bearer(&self.app, method, uri, &Self::token(sub), body).await
+    }
+
+    /// The user row for `sub`, provisioning it if it has not called yet.
+    pub async fn user_id(&self, sub: &str) -> uuid::Uuid {
+        uc_db::repos::user::find_or_create_by_external_id(&self.pool, sub)
+            .await
+            .expect("user")
+            .id
+    }
+}
