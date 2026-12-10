@@ -195,6 +195,143 @@ async fn principal_filter_resolves_like_a_grant_and_names_like_a_listing() {
     assert!(grants(&app, Some("nobody")).await.is_empty());
 }
 
+// ── owner, created_by and updated_by hold a user id ──────────────────────────
+
+/// ann owns catalog `c`, and creates schema `c.s` in it.
+async fn anns_schema(app: &RbacApp) -> Value {
+    let (s, b) = grant(
+        app,
+        json!([{"principal": "ann@x.test", "add": ["OWNER"], "remove": []}]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    ok(
+        app,
+        "ann-sub",
+        "POST",
+        &format!("{UC}/schemas"),
+        Some(json!({"name": "s", "catalog_name": "c"})),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_securable_stores_the_creators_id_and_shows_their_email() {
+    let app = setup().await;
+    let created = anns_schema(&app).await;
+    assert_eq!(created["created_by"], "ann@x.test", "{created}");
+    let ann = user::get_by_email(&app.pool, "ann@x.test")
+        .await
+        .unwrap()
+        .unwrap();
+    let row = uc_db::repos::schema::get_by_full_name(&app.pool, "c", "s")
+        .await
+        .unwrap();
+    assert_eq!(row.created_by, Some(ann.id.to_string()), "stored as the id");
+    let got = ok(&app, ADMIN, "GET", &format!("{UC}/schemas/c.s"), None).await;
+    assert_eq!(got["created_by"], "ann@x.test");
+    let listed = ok(
+        &app,
+        ADMIN,
+        "GET",
+        &format!("{UC}/schemas?catalog_name=c"),
+        None,
+    )
+    .await;
+    assert_eq!(listed["schemas"][0]["created_by"], "ann@x.test", "{listed}");
+}
+
+#[tokio::test]
+async fn a_user_who_gains_an_email_shows_it_on_what_they_made_before() {
+    let app = setup().await;
+    let (s, b) = grant(
+        &app,
+        json!([{"principal": "dan-sub", "add": ["OWNER"], "remove": []}]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let before = ok(
+        &app,
+        "dan-sub",
+        "POST",
+        &format!("{UC}/schemas"),
+        Some(json!({"name": "d", "catalog_name": "c"})),
+    )
+    .await;
+    assert_eq!(before["created_by"], "dan-sub");
+    let (s, b) = app
+        .call(
+            ADMIN,
+            "POST",
+            &format!("{CTRL}/scim2/Users"),
+            Some(json!({"userName": "dan@x.test", "externalId": "dan-sub"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let after = ok(&app, ADMIN, "GET", &format!("{UC}/schemas/c.d"), None).await;
+    assert_eq!(after["created_by"], "dan@x.test", "{after}");
+}
+
+async fn set_schema_owner(app: &RbacApp, owner: &str) -> (StatusCode, Value) {
+    app.call(
+        ADMIN,
+        "PATCH",
+        &format!("{UC}/schemas/c.s"),
+        Some(json!({ "owner": owner })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_owner_set_by_name_is_stored_by_id_and_an_unknown_one_is_404() {
+    let app = setup().await;
+    anns_schema(&app).await;
+    // By her subject: stored as her id, shown as her email.
+    let (s, b) = set_schema_owner(&app, "ann-sub").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["owner"], "ann@x.test", "{b}");
+    let ann = user::get_by_email(&app.pool, "ann@x.test")
+        .await
+        .unwrap()
+        .unwrap();
+    let row = uc_db::repos::schema::get_by_full_name(&app.pool, "c", "s")
+        .await
+        .unwrap();
+    assert_eq!(row.owner, Some(ann.id.to_string()));
+    assert_eq!(b["updated_by"], ADMIN, "{b}");
+
+    let (s, b) = set_schema_owner(&app, "nobody@x.test").await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+    let row = uc_db::repos::schema::get_by_full_name(&app.pool, "c", "s")
+        .await
+        .unwrap();
+    assert_eq!(row.owner, Some(ann.id.to_string()), "unchanged");
+}
+
+/// A name written before ids were stored is shown as it was written.
+#[tokio::test]
+async fn a_value_from_before_ids_is_shown_as_stored() {
+    let app = setup().await;
+    anns_schema(&app).await;
+    let row = uc_db::repos::schema::get_by_full_name(&app.pool, "c", "s")
+        .await
+        .unwrap();
+    uc_db::repos::schema::update(
+        &app.pool,
+        row.id,
+        None,
+        None,
+        Some("legacy-owner"),
+        Some("legacy-updater"),
+        1,
+    )
+    .await
+    .unwrap();
+    let got = ok(&app, ADMIN, "GET", &format!("{UC}/schemas/c.s"), None).await;
+    assert_eq!(got["owner"], "legacy-owner");
+    assert_eq!(got["updated_by"], "legacy-updater");
+}
+
 // ── SCIM and OIDC meet on one row ────────────────────────────────────────────
 
 async fn scim_create(app: &RbacApp, body: Value) -> (StatusCode, Value) {

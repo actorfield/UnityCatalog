@@ -70,7 +70,7 @@ pub async fn create_model(
         name: req.name.clone(),
         owner: None,
         created_at: Some(now),
-        created_by: auth_sub(&state, &claims).map(String::from),
+        created_by: auth_principal(&state, &claims),
         updated_at: None,
         updated_by: None,
         comment: req.comment.clone(),
@@ -93,12 +93,8 @@ pub async fn create_model(
     let props = property::get_for_entity(&state.pool, id, "registered_model")
         .await
         .ok();
-    Ok(Json(to_model_info(
-        created,
-        &req.catalog_name,
-        &req.schema_name,
-        props,
-    )))
+    let info = to_model_info(created, &req.catalog_name, &req.schema_name, props);
+    Ok(Json(named(&state, info).await?))
 }
 
 pub async fn list_models(
@@ -137,11 +133,14 @@ pub async fn list_models(
     } else {
         rows.iter().map(|r| r.id).collect()
     };
-    let registered_models = rows
+    let mut registered_models: Vec<_> = rows
         .into_iter()
         .filter(|r| visible_ids.contains(&r.id))
         .map(|r| to_model_info(r, cat, sch, None))
         .collect();
+    for m in &mut registered_models {
+        name_principals(&state, m).await?;
+    }
     Ok(Json(ListRegisteredModelsResponse {
         registered_models,
         next_page_token: next_token,
@@ -160,7 +159,9 @@ pub async fn get_model(
     let props = property::get_for_entity(&state.pool, row.id, "registered_model")
         .await
         .ok();
-    Ok(Json(to_model_info(row, cat, sch, props)))
+    Ok(Json(
+        named(&state, to_model_info(row, cat, sch, props)).await?,
+    ))
 }
 
 pub async fn update_model(
@@ -180,14 +181,15 @@ pub async fn update_model(
     if let Some(ref new_name) = req.new_name {
         validate_sql_name(new_name)?;
     }
+    let owner = owner_to_store(&state, req.owner.as_deref()).await?;
     model::update_model(
         &state.pool,
         existing.id,
         req.new_name.as_deref(),
         req.comment.as_deref(),
-        req.owner.as_deref(),
+        owner.as_deref(),
         now,
-        auth_sub(&state, &claims),
+        auth_principal(&state, &claims).as_deref(),
     )
     .await?;
     if let Some(ref props) = req.properties {
@@ -200,7 +202,9 @@ pub async fn update_model(
     let props = property::get_for_entity(&state.pool, existing.id, "registered_model")
         .await
         .ok();
-    Ok(Json(to_model_info(updated, cat, sch, props)))
+    Ok(Json(
+        named(&state, to_model_info(updated, cat, sch, props)).await?,
+    ))
 }
 
 pub async fn delete_model(
@@ -254,7 +258,7 @@ pub async fn create_version(
         status: Some("PENDING_REGISTRATION".into()),
         owner: None,
         created_at: Some(now),
-        created_by: auth_sub(&state, &claims).map(String::from),
+        created_by: auth_principal(&state, &claims),
         updated_at: None,
         updated_by: None,
         comment: req.comment.clone(),
@@ -263,12 +267,13 @@ pub async fn create_version(
     let created = model::create_version(&state.pool, &row).await?;
     // Update max_version_number on the parent model
     model::set_max_version(&state.pool, model.id, next_ver).await?;
-    Ok(Json(to_version_info(
+    let info = to_version_info(
         created,
         &req.catalog_name,
         &req.schema_name,
         &req.model_name,
-    )))
+    );
+    Ok(Json(named(&state, info).await?))
 }
 
 pub async fn list_versions(
@@ -281,10 +286,13 @@ pub async fn list_versions(
     let model = model::get_model_by_schema_and_name(&state.pool, schema.id, mdl).await?;
     require_caller(&state, &claims, model.id, &[Privilege::Execute]).await?;
     let rows = model::list_versions(&state.pool, model.id).await?;
-    let model_versions = rows
+    let mut model_versions: Vec<_> = rows
         .into_iter()
         .map(|r| to_version_info(r, cat, sch, mdl))
         .collect();
+    for v in &mut model_versions {
+        name_principals(&state, v).await?;
+    }
     Ok(Json(ListModelVersionsResponse {
         model_versions,
         next_page_token: None,
@@ -304,7 +312,9 @@ pub async fn get_version(
         .map_err(|_| UcError::invalid_argument("version must be an integer"))?;
     require_caller(&state, &claims, model.id, &[Privilege::Execute]).await?;
     let row = model::get_version(&state.pool, model.id, ver).await?;
-    Ok(Json(to_version_info(row, cat, sch, mdl)))
+    Ok(Json(
+        named(&state, to_version_info(row, cat, sch, mdl)).await?,
+    ))
 }
 
 pub async fn update_version(
@@ -330,11 +340,13 @@ pub async fn update_version(
         row.id,
         req.comment.as_deref(),
         now,
-        auth_sub(&state, &claims),
+        auth_principal(&state, &claims).as_deref(),
     )
     .await?;
     let updated = model::get_version(&state.pool, model.id, ver).await?;
-    Ok(Json(to_version_info(updated, cat, sch, mdl)))
+    Ok(Json(
+        named(&state, to_version_info(updated, cat, sch, mdl)).await?,
+    ))
 }
 
 pub async fn delete_version(
@@ -376,7 +388,9 @@ pub async fn finalize_version(
     };
     model::set_version_status(&state.pool, row.id, status_str).await?;
     let updated = model::get_version(&state.pool, model.id, ver).await?;
-    Ok(Json(to_version_info(updated, cat, sch, mdl)))
+    Ok(Json(
+        named(&state, to_version_info(updated, cat, sch, mdl)).await?,
+    ))
 }
 
 fn to_model_info(

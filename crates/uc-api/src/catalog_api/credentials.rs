@@ -48,7 +48,7 @@ pub async fn create(
         comment: req.comment.clone(),
         owner: None,
         created_at: now,
-        created_by: auth_sub(&state, &claims).map(String::from),
+        created_by: auth_principal(&state, &claims),
         updated_at: None,
         updated_by: None,
     };
@@ -61,7 +61,7 @@ pub async fn create(
                 .await?;
         }
     }
-    Ok(Json(to_cred_info(created)))
+    Ok(Json(named(&state, to_cred_info(created)).await?))
 }
 
 pub async fn list(
@@ -88,7 +88,10 @@ pub async fn list(
         .min(1000);
     let (rows, next_token) =
         credential::list(&state.pool, params.page_token.as_deref(), max).await?;
-    let credentials = rows.into_iter().map(to_cred_info).collect();
+    let mut credentials: Vec<_> = rows.into_iter().map(to_cred_info).collect();
+    for c in &mut credentials {
+        name_principals(&state, c).await?;
+    }
     Ok(Json(ListCredentialsResponse {
         credentials,
         next_page_token: next_token,
@@ -111,7 +114,7 @@ pub async fn get(
         )
         .await?;
     }
-    Ok(Json(to_cred_info(row)))
+    Ok(Json(named(&state, to_cred_info(row)).await?))
 }
 
 pub async fn update(
@@ -131,19 +134,20 @@ pub async fn update(
         .aws_iam_role
         .as_ref()
         .map(|r| serde_json::to_string(r).unwrap_or_default());
+    let owner = owner_to_store(&state, req.owner.as_deref()).await?;
     credential::update(
         &state.pool,
         existing.id,
         req.new_name.as_deref(),
         req.comment.as_deref(),
-        req.owner.as_deref(),
+        owner.as_deref(),
         new_credential_json.as_deref(),
         now,
-        auth_sub(&state, &claims),
+        auth_principal(&state, &claims).as_deref(),
     )
     .await?;
     let updated = credential::get_by_name(&state.pool, effective_name).await?;
-    Ok(Json(to_cred_info(updated)))
+    Ok(Json(named(&state, to_cred_info(updated)).await?))
 }
 
 pub async fn delete(

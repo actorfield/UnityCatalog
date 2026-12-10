@@ -13,9 +13,32 @@ use uuid::Uuid;
 
 use crate::catalog_api::locations::{authorize_location, claim, LocationUse};
 use crate::{
-    catalog_api::helpers::{get_user, remove_authorizations, validate_sql_name},
+    catalog_api::helpers::{
+        auth_principal, get_user, name_principals, named, owner_to_store, remove_authorizations,
+        validate_sql_name,
+    },
     state::AppState,
 };
+use uc_db::models::catalog::CatalogRow;
+
+fn to_catalog_info(
+    r: CatalogRow,
+    properties: Option<std::collections::HashMap<String, String>>,
+) -> CatalogInfo {
+    CatalogInfo {
+        name: r.name,
+        comment: r.comment,
+        properties,
+        owner: r.owner,
+        created_at: Some(r.created_at),
+        created_by: r.created_by,
+        updated_at: r.updated_at,
+        updated_by: r.updated_by,
+        id: Some(r.id),
+        storage_root: r.storage_root,
+        storage_location: r.storage_location,
+    }
+}
 
 #[derive(serde::Deserialize)]
 pub struct ListParams {
@@ -48,11 +71,7 @@ pub async fn create(
     }
     let id = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp_millis();
-    let creator = if state.auth_enabled {
-        Some(claims.sub.as_str())
-    } else {
-        None
-    };
+    let creator = auth_principal(&state, &claims);
 
     let row = catalog::create_claiming(
         &state.pool,
@@ -60,7 +79,7 @@ pub async fn create(
         &req.name,
         req.comment.as_deref(),
         None,
-        creator,
+        creator.as_deref(),
         req.storage_root.as_deref(),
         now,
         claim(&state, req.storage_root.as_deref()),
@@ -91,19 +110,7 @@ pub async fn create(
         .await
         .ok();
 
-    Ok(Json(CatalogInfo {
-        name: row.name,
-        comment: row.comment,
-        properties: props,
-        owner: row.owner,
-        created_at: Some(row.created_at),
-        created_by: row.created_by,
-        updated_at: row.updated_at,
-        updated_by: row.updated_by,
-        id: Some(row.id),
-        storage_root: row.storage_root,
-        storage_location: row.storage_location,
-    }))
+    Ok(Json(named(&state, to_catalog_info(row, props)).await?))
 }
 
 pub async fn list(
@@ -119,22 +126,11 @@ pub async fn list(
         .min(1000);
     let (rows, next_token) = catalog::list(&state.pool, params.page_token.as_deref(), max).await?;
 
-    let catalogs = rows
-        .into_iter()
-        .map(|r| CatalogInfo {
-            name: r.name,
-            comment: r.comment,
-            properties: None, // Properties loaded on demand per-catalog for list
-            owner: r.owner,
-            created_at: Some(r.created_at),
-            created_by: r.created_by,
-            updated_at: r.updated_at,
-            updated_by: r.updated_by,
-            id: Some(r.id),
-            storage_root: r.storage_root,
-            storage_location: r.storage_location,
-        })
-        .collect();
+    // Properties are loaded per catalog on get, not for a list.
+    let mut catalogs: Vec<_> = rows.into_iter().map(|r| to_catalog_info(r, None)).collect();
+    for c in &mut catalogs {
+        name_principals(&state, c).await?;
+    }
 
     Ok(Json(ListCatalogsResponse {
         catalogs,
@@ -151,19 +147,7 @@ pub async fn get(
         .await
         .ok();
 
-    Ok(Json(CatalogInfo {
-        name: row.name,
-        comment: row.comment,
-        properties: props,
-        owner: row.owner,
-        created_at: Some(row.created_at),
-        created_by: row.created_by,
-        updated_at: row.updated_at,
-        updated_by: row.updated_by,
-        id: Some(row.id),
-        storage_root: row.storage_root,
-        storage_location: row.storage_location,
-    }))
+    Ok(Json(named(&state, to_catalog_info(row, props)).await?))
 }
 
 pub async fn update(
@@ -189,19 +173,16 @@ pub async fn update(
     }
 
     let now = chrono::Utc::now().timestamp_millis();
-    let updater = if state.auth_enabled {
-        Some(claims.sub.as_str())
-    } else {
-        None
-    };
+    let updater = auth_principal(&state, &claims);
+    let owner = owner_to_store(&state, req.owner.as_deref()).await?;
 
     let row = catalog::update(
         &state.pool,
         &name,
         req.new_name.as_deref(),
         req.comment.as_deref(),
-        req.owner.as_deref(),
-        updater,
+        owner.as_deref(),
+        updater.as_deref(),
         now,
     )
     .await?;
@@ -216,19 +197,7 @@ pub async fn update(
         .await
         .ok();
 
-    Ok(Json(CatalogInfo {
-        name: row.name,
-        comment: row.comment,
-        properties: props,
-        owner: row.owner,
-        created_at: Some(row.created_at),
-        created_by: row.created_by,
-        updated_at: row.updated_at,
-        updated_by: row.updated_by,
-        id: Some(row.id),
-        storage_root: row.storage_root,
-        storage_location: row.storage_location,
-    }))
+    Ok(Json(named(&state, to_catalog_info(row, props)).await?))
 }
 
 #[derive(serde::Deserialize)]

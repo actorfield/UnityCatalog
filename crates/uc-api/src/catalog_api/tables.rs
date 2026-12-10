@@ -46,7 +46,7 @@ pub async fn create(
     limits.columns(req.columns.as_deref())?;
     limits.storage_location(req.storage_location.as_deref())?;
     let now = now_ms();
-    let caller = auth_sub(&state, &claims).map(String::from);
+    let caller = auth_principal(&state, &claims);
 
     // ── #1143: Managed table staging commit flow ──────────────────────────────
     let (id, storage_location) = match req.table_type {
@@ -173,13 +173,8 @@ pub async fn create(
     let props = property::get_for_entity(&state.pool, id, "table")
         .await
         .ok();
-    Ok(Json(to_table_info(
-        created,
-        &req.catalog_name,
-        &req.schema_name,
-        columns,
-        props,
-    )))
+    let info = to_table_info(created, &req.catalog_name, &req.schema_name, columns, props);
+    Ok(Json(named(&state, info).await?))
 }
 
 pub async fn list(
@@ -217,11 +212,14 @@ pub async fn list(
     } else {
         rows.iter().map(|r| r.id).collect()
     };
-    let tables = rows
+    let mut tables: Vec<_> = rows
         .into_iter()
         .filter(|r| visible_ids.contains(&r.id))
         .map(|r| to_table_info(r, &params.catalog_name, &params.schema_name, None, None))
         .collect();
+    for t in &mut tables {
+        name_principals(&state, t).await?;
+    }
     Ok(Json(ListTablesResponse {
         tables,
         next_page_token: next_token,
@@ -241,7 +239,9 @@ pub async fn get(
     let props = property::get_for_entity(&state.pool, row.id, "table")
         .await
         .ok();
-    Ok(Json(to_table_info(row, cat, sch, columns, props)))
+    Ok(Json(
+        named(&state, to_table_info(row, cat, sch, columns, props)).await?,
+    ))
 }
 
 pub async fn delete(

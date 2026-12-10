@@ -44,7 +44,7 @@ pub async fn create(
         &req.name,
         req.comment.as_deref(),
         None,
-        auth_sub(&state, &claims),
+        auth_principal(&state, &claims).as_deref(),
         req.storage_root.as_deref(),
         now,
         claim(&state, req.storage_root.as_deref()),
@@ -65,7 +65,9 @@ pub async fn create(
     let props = property::get_for_entity(&state.pool, id, "schema")
         .await
         .ok();
-    Ok(Json(to_schema_info(row, catalog.name, props)))
+    Ok(Json(
+        named(&state, to_schema_info(row, catalog.name, props)).await?,
+    ))
 }
 
 pub async fn list(
@@ -102,11 +104,14 @@ pub async fn list(
     } else {
         rows.iter().map(|r| r.id).collect()
     };
-    let schemas = rows
+    let mut schemas: Vec<_> = rows
         .into_iter()
         .filter(|r| visible_ids.contains(&r.id))
         .map(|r| to_schema_info(r, catalog.name.clone(), None))
         .collect();
+    for s in &mut schemas {
+        name_principals(&state, s).await?;
+    }
     Ok(Json(ListSchemasResponse {
         schemas,
         next_page_token: next_token,
@@ -122,7 +127,9 @@ pub async fn get(
     let props = property::get_for_entity(&state.pool, row.id, "schema")
         .await
         .ok();
-    Ok(Json(to_schema_info(row, cat.to_string(), props)))
+    Ok(Json(
+        named(&state, to_schema_info(row, cat.to_string(), props)).await?,
+    ))
 }
 
 pub async fn update(
@@ -138,13 +145,14 @@ pub async fn update(
         require(&state, user.id, existing.id, Privilege::Owner).await?;
     }
     let now = chrono::Utc::now().timestamp_millis();
+    let owner = owner_to_store(&state, req.owner.as_deref()).await?;
     let row = schema::update(
         &state.pool,
         existing.id,
         req.new_name.as_deref(),
         req.comment.as_deref(),
-        req.owner.as_deref(),
-        auth_sub(&state, &claims),
+        owner.as_deref(),
+        auth_principal(&state, &claims).as_deref(),
         now,
     )
     .await?;
@@ -156,7 +164,9 @@ pub async fn update(
     let props = property::get_for_entity(&state.pool, row.id, "schema")
         .await
         .ok();
-    Ok(Json(to_schema_info(row, cat.to_string(), props)))
+    Ok(Json(
+        named(&state, to_schema_info(row, cat.to_string(), props)).await?,
+    ))
 }
 
 #[derive(serde::Deserialize)]

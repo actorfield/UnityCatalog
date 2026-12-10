@@ -239,7 +239,7 @@ pub async fn check_owner_transfer(
         ));
     }
     Ok(Some(OwnerTransfer {
-        name: new_owner.to_string(),
+        name: target.id.to_string(),
         target: Some(target.id),
     }))
 }
@@ -312,12 +312,93 @@ pub async fn require_metastore_admin(state: &AppState, claims: &UcClaims) -> Res
     Err(UcError::permission_denied("metastore admin required"))
 }
 
-pub fn auth_sub<'a>(state: &AppState, claims: &'a UcClaims) -> Option<&'a str> {
-    if state.auth_enabled {
-        Some(claims.sub.as_str())
-    } else {
-        None
+/// What a securable's `owner`, `created_by` and `updated_by` store for the
+/// caller: their user id, which [`name_principals`] renders on the way out,
+/// so a user who gains an email shows it everywhere at once. `None` with
+/// auth off.
+pub fn auth_principal(state: &AppState, claims: &UcClaims) -> Option<String> {
+    if !state.auth_enabled {
+        return None;
     }
+    Some(
+        claims
+            .user_id
+            .map_or_else(|| claims.sub.clone(), |id| id.to_string()),
+    )
+}
+
+/// The `owner` to store for a name a request gives: the user's id, resolved
+/// as [`resolve_principal`] does (404 for no such user). With auth off, the
+/// name as given.
+pub async fn owner_to_store(
+    state: &AppState,
+    name: Option<&str>,
+) -> Result<Option<String>, UcError> {
+    match name {
+        Some(n) if state.auth_enabled => {
+            Ok(Some(resolve_principal(state, n).await?.id.to_string()))
+        }
+        other => Ok(other.map(String::from)),
+    }
+}
+
+/// A response that names principals in its `owner`, `created_by` and
+/// `updated_by` fields.
+pub trait NamesPrincipals {
+    fn principal_fields(&mut self) -> [Option<&mut Option<String>>; 3];
+}
+
+macro_rules! names_principals {
+    ($($t:ty),* $(,)?) => {$(
+        impl NamesPrincipals for $t {
+            fn principal_fields(&mut self) -> [Option<&mut Option<String>>; 3] {
+                [Some(&mut self.owner), Some(&mut self.created_by), Some(&mut self.updated_by)]
+            }
+        }
+    )*};
+}
+
+names_principals!(
+    uc_openapi::catalog::CatalogInfo,
+    uc_openapi::catalog::SchemaInfo,
+    uc_openapi::catalog::TableInfo,
+    uc_openapi::catalog::VolumeInfo,
+    uc_openapi::catalog::FunctionInfo,
+    uc_openapi::catalog::RegisteredModelInfo,
+    uc_openapi::catalog::CredentialInfo,
+    uc_openapi::catalog::ExternalLocationInfo,
+);
+
+impl NamesPrincipals for uc_openapi::catalog::ModelVersionInfo {
+    fn principal_fields(&mut self) -> [Option<&mut Option<String>>; 3] {
+        [None, Some(&mut self.created_by), Some(&mut self.updated_by)]
+    }
+}
+
+/// Name the principals `info` stores by id with [`principal_name`]. A value
+/// that is no user id (written before ids were stored) or names a deleted
+/// user is shown as stored.
+pub async fn name_principals<T: NamesPrincipals>(
+    state: &AppState,
+    info: &mut T,
+) -> Result<(), UcError> {
+    for field in info.principal_fields().into_iter().flatten() {
+        let Some(id) = field.as_deref().and_then(|v| Uuid::parse_str(v).ok()) else {
+            continue;
+        };
+        match user::get_by_id(&state.pool, id).await {
+            Ok(u) => *field = Some(principal_name(&u)),
+            Err(e) if e.code == uc_errors::ErrorCode::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// [`name_principals`] on the response, then the response.
+pub async fn named<T: NamesPrincipals>(state: &AppState, mut info: T) -> Result<T, UcError> {
+    name_principals(state, &mut info).await?;
+    Ok(info)
 }
 
 pub fn now_ms() -> i64 {

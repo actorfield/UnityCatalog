@@ -74,9 +74,9 @@ pub async fn create(
         comment: req.comment.clone(),
         storage_location,
         // The creator is granted OWNER below; record it so get/list show it.
-        owner: auth_sub(&state, &claims).map(String::from),
+        owner: auth_principal(&state, &claims),
         created_at: now,
-        created_by: auth_sub(&state, &claims).map(String::from),
+        created_by: auth_principal(&state, &claims),
         updated_at: None,
         updated_by: None,
         volume_type: format!("{:?}", req.volume_type).to_uppercase(),
@@ -98,12 +98,8 @@ pub async fn create(
     let props = property::get_for_entity(&state.pool, id, "volume")
         .await
         .ok();
-    Ok(Json(to_volume_info(
-        created,
-        &req.catalog_name,
-        &req.schema_name,
-        props,
-    )))
+    let info = to_volume_info(created, &req.catalog_name, &req.schema_name, props);
+    Ok(Json(named(&state, info).await?))
 }
 
 pub async fn list(
@@ -141,11 +137,14 @@ pub async fn list(
     } else {
         rows.iter().map(|r| r.id).collect()
     };
-    let volumes = rows
+    let mut volumes: Vec<_> = rows
         .into_iter()
         .filter(|r| visible_ids.contains(&r.id))
         .map(|r| to_volume_info(r, &params.catalog_name, &params.schema_name, None))
         .collect();
+    for v in &mut volumes {
+        name_principals(&state, v).await?;
+    }
     Ok(Json(ListVolumesResponseContent {
         volumes,
         next_page_token: next_token,
@@ -164,7 +163,9 @@ pub async fn get(
     let props = property::get_for_entity(&state.pool, row.id, "volume")
         .await
         .ok();
-    Ok(Json(to_volume_info(row, cat, sch, props)))
+    Ok(Json(
+        named(&state, to_volume_info(row, cat, sch, props)).await?,
+    ))
 }
 
 pub async fn update(
@@ -203,7 +204,7 @@ pub async fn update(
         req.comment.as_deref(),
         transfer.as_ref().map(|t| t.name.as_str()),
         now_ms(),
-        auth_sub(&state, &claims),
+        auth_principal(&state, &claims).as_deref(),
     )
     .await?;
     if let Some(t) = &transfer {
@@ -215,7 +216,9 @@ pub async fn update(
     let props = property::get_for_entity(&state.pool, existing.id, "volume")
         .await
         .ok();
-    Ok(Json(to_volume_info(row, cat, sch, props)))
+    Ok(Json(
+        named(&state, to_volume_info(row, cat, sch, props)).await?,
+    ))
 }
 
 pub async fn delete(
