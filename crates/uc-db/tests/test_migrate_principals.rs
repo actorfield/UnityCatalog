@@ -74,6 +74,36 @@ async fn setup() -> (AnyPool, Uuid, Uuid, Uuid, Uuid) {
     (pool, ann, svc, carol, c)
 }
 
+/// Some issuers' subjects are UUIDs. A stored subject that is no user's id
+/// is a name like any other, and is rewritten to the id of its user.
+#[tokio::test]
+async fn a_uuid_shaped_subject_is_a_name_not_an_id() {
+    let pool = AnyPool::open(Arc::new(uc_db::store::memory::MemoryLog::new()))
+        .await
+        .unwrap();
+    let subject = Uuid::now_v7().to_string();
+    let user = user::find_or_create_by_external_id(&pool, &subject)
+        .await
+        .unwrap()
+        .id;
+    assert_ne!(user.to_string(), subject);
+    let (owner, created_by) = (Some(subject.as_str()), Some(subject.as_str()));
+    catalog::create(&pool, Uuid::now_v7(), "k", None, owner, created_by, None, 0)
+        .await
+        .unwrap();
+
+    let report = principals::migrate(&pool, true).await.unwrap();
+    assert_eq!(report.rewritten.len(), 2, "{report:?}");
+    let k = catalog::get_by_name(&pool, "k").await.unwrap();
+    assert_eq!(k.owner, Some(user.to_string()));
+    assert_eq!(k.created_by, Some(user.to_string()));
+    assert!(principals::migrate(&pool, true)
+        .await
+        .unwrap()
+        .rewritten
+        .is_empty());
+}
+
 #[tokio::test]
 async fn report_writes_nothing() {
     let (pool, ..) = setup().await;

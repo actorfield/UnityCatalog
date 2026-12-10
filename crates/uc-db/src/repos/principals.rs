@@ -72,7 +72,9 @@ pub async fn migrate(store: &Store, apply: bool) -> Result<Report, UcError> {
                         let Some(name) = body.get(field).and_then(|v| v.as_str()) else {
                             continue;
                         };
-                        if Uuid::parse_str(name).is_ok() {
+                        // Already a user's id. A UUID that is no user's id is
+                        // a name: some issuers' subjects are UUIDs.
+                        if is_user_id(&users, name) {
                             continue;
                         }
                         let at = Field {
@@ -112,6 +114,10 @@ fn users(snap: &Snapshot) -> Result<Vec<UserRow>, UcError> {
             )),
         })
         .collect()
+}
+
+fn is_user_id(users: &[UserRow], value: &str) -> bool {
+    Uuid::parse_str(value).is_ok_and(|id| users.iter().any(|u| u.id == id))
 }
 
 /// As `PATCH /permissions` resolves a principal: by email, then by
