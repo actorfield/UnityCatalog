@@ -1,123 +1,367 @@
-use crate::{catalog_api::helpers::require_caller, state::AppState};
-use axum::{
-    extract::{Query, State},
-    Extension, Json,
+//! The Delta commits API, `/delta/preview/commits`, as the Unity Catalog spec
+//! defines it and the Spark connector calls it for managed tables.
+//!
+//! A managed table's newest commits live here until the client copies them
+//! into `_delta_log` ("backfills" them) and reports the newest version it
+//! copied. Upstream then deletes the backfilled commits. Our commit store is
+//! write-once, so instead we latch `is_backfilled_latest_commit` on the
+//! newest backfilled commit: every version above the highest latched one is
+//! still unbackfilled. At most `MAX_UNBACKFILLED` commits may be unbackfilled,
+//! so they always sit in the table's last `MAX_UNBACKFILLED + 1` versions.
+
+use crate::catalog_api::{
+    helpers::{now_ms, require_caller},
+    tables::column_rows,
 };
+use crate::state::AppState;
+use axum::{body::Bytes, extract::State, Extension, Json};
 use std::sync::Arc;
 use uc_auth::UcClaims;
 use uc_db::{
-    models::delta::DeltaCommitRow,
-    repos::{delta, schema, table},
+    models::{delta::DeltaCommitRow, table::TableRow},
+    repos::{delta, location::same_location, property, table},
 };
-use uc_errors::UcError;
-use uc_openapi::catalog::{CommitInfo, GetCommitsResponse};
+use uc_errors::{ErrorCode, UcError};
+use uc_openapi::catalog::{
+    DeltaCommit, DeltaCommitInfo, DeltaGetCommits, DeltaGetCommitsResponse, DeltaMetadata,
+};
 use uc_types::Privilege;
 use uuid::Uuid;
 
-#[derive(serde::Deserialize)]
-pub struct GetParams {
-    pub table_full_name: String,
-    pub starting_version: Option<i64>,
-    pub ending_version: Option<i64>,
+/// As upstream: the most commits a table may hold that are not yet backfilled.
+const MAX_UNBACKFILLED: i64 = 10;
+
+/// The unbackfilled part of a table's commit log.
+struct Log {
+    latest: i64,
+    /// Newest backfilled version; `first - 1` when none is marked.
+    backfilled: i64,
+    /// Ascending.
+    unbackfilled: Vec<DeltaCommitRow>,
 }
 
-#[derive(serde::Deserialize)]
-pub struct CommitRequest {
-    pub table_full_name: String,
-    pub version: i64,
-    pub timestamp: i64,
-    pub file_name: Option<String>,
-    pub file_size: Option<i64>,
-    pub file_modification_timestamp: Option<i64>,
+async fn read_log(state: &AppState, table_id: Uuid) -> Result<Option<Log>, UcError> {
+    let Some(latest) = delta::latest_version(&state.pool, table_id).await? else {
+        return Ok(None);
+    };
+    let from = (latest - MAX_UNBACKFILLED).max(0);
+    let rows = delta::list_for_table(&state.pool, table_id, Some(from), Some(latest)).await?;
+    let backfilled = rows
+        .iter()
+        .filter(|r| r.is_backfilled_latest_commit)
+        .map(|r| r.commit_version)
+        .max()
+        .unwrap_or_else(|| rows.first().map_or(latest, |r| r.commit_version) - 1);
+    let unbackfilled = rows
+        .into_iter()
+        .filter(|r| r.commit_version > backfilled)
+        .collect();
+    Ok(Some(Log {
+        latest,
+        backfilled,
+        unbackfilled,
+    }))
+}
+
+fn info(r: &DeltaCommitRow) -> DeltaCommitInfo {
+    DeltaCommitInfo {
+        version: r.commit_version,
+        timestamp: r.commit_timestamp,
+        file_name: r.commit_filename.clone(),
+        file_size: r.commit_filesize,
+        file_modification_timestamp: r.commit_file_modification_timestamp,
+    }
+}
+
+async fn get_table(state: &AppState, table_id: &str) -> Result<TableRow, UcError> {
+    let id = Uuid::parse_str(table_id)
+        .map_err(|_| UcError::invalid_argument("table_id must be a UUID"))?;
+    table::get_by_id(&state.pool, id).await
+}
+
+/// The table's location, if it is a managed Delta table.
+fn managed_delta_location(t: &TableRow) -> Result<&str, UcError> {
+    if t.r#type != "MANAGED" {
+        return Err(UcError::invalid_argument(
+            "Only managed tables are supported for Delta commits",
+        ));
+    }
+    if t.data_source_format.as_deref() != Some("DELTA") {
+        return Err(UcError::invalid_argument(
+            "Only delta tables are supported for Delta commits",
+        ));
+    }
+    t.url.as_deref().ok_or_else(|| {
+        UcError::new(
+            ErrorCode::Internal,
+            format!("Managed table doesn't have a URI: {}", t.id),
+        )
+    })
 }
 
 pub async fn get_commits(
     State(state): State<AppState>,
     Extension(claims): Extension<Arc<UcClaims>>,
-    Query(params): Query<GetParams>,
-) -> Result<Json<GetCommitsResponse>, UcError> {
-    let parts: Vec<&str> = params.table_full_name.splitn(3, '.').collect();
-    let [catalog_name, schema_name, table_name] = parts.as_slice() else {
+    // The spec sends a JSON body on GET; read it whatever the content type.
+    body: Bytes,
+) -> Result<Json<DeltaGetCommitsResponse>, UcError> {
+    let req: DeltaGetCommits = serde_json::from_slice(&body)
+        .map_err(|e| UcError::invalid_argument(format!("Invalid request body: {e}")))?;
+    if req.start_version < 0 {
         return Err(UcError::invalid_argument(
-            "table_full_name must be catalog.schema.table",
+            "Field must be >=0: start_version",
         ));
+    }
+    if req.end_version.is_some_and(|e| e < req.start_version) {
+        return Err(UcError::invalid_argument(
+            "end_version must be >=start_version if set",
+        ));
+    }
+    let t = get_table(&state, &req.table_id).await?;
+    require_caller(&state, &claims, t.id, &[Privilege::Select]).await?;
+    managed_delta_location(&t)?;
+
+    let Some(log) = read_log(&state, t.id).await? else {
+        return Ok(Json(DeltaGetCommitsResponse {
+            commits: vec![],
+            latest_table_version: 0,
+        }));
     };
-    let schema = schema::get_by_full_name(&state.pool, catalog_name, schema_name).await?;
-    let table = table::get_by_schema_and_name(&state.pool, schema.id, table_name).await?;
-    require_caller(&state, &claims, table.id, &[Privilege::Select]).await?;
-    let commits = delta::list_for_table(
-        &state.pool,
-        table.id,
-        params.starting_version,
-        params.ending_version,
-    )
-    .await?;
-    let latest = delta::latest_version(&state.pool, table.id)
-        .await?
-        .unwrap_or(-1);
-    let commits_info = commits
-        .into_iter()
-        .map(|c| CommitInfo {
-            version: c.commit_version,
-            timestamp: c.commit_timestamp,
-            operation: None,
-            file_name: Some(c.commit_filename),
-            file_size: Some(c.commit_filesize),
-            file_modification_timestamp: Some(c.commit_file_modification_timestamp),
-        })
+    // As upstream: at most MAX_UNBACKFILLED per page, the oldest first.
+    let oldest = log
+        .unbackfilled
+        .first()
+        .map_or(log.latest, |r| r.commit_version);
+    let page_end = req.start_version.max(oldest) + MAX_UNBACKFILLED - 1;
+    let end = req.end_version.map_or(page_end, |e| e.min(page_end));
+    let commits = log
+        .unbackfilled
+        .iter()
+        .rev()
+        .filter(|r| (req.start_version..=end).contains(&r.commit_version))
+        .map(info)
         .collect();
-    Ok(Json(GetCommitsResponse {
-        commits_info,
-        latest_table_version: latest,
+    Ok(Json(DeltaGetCommitsResponse {
+        commits,
+        latest_table_version: log.latest,
     }))
+}
+
+fn validate(req: &DeltaCommit) -> Result<(), UcError> {
+    if req.table_id.is_empty() {
+        return Err(UcError::invalid_argument(
+            "Field can not be empty: table_id",
+        ));
+    }
+    if req.table_uri.is_empty() {
+        return Err(UcError::invalid_argument(
+            "Field can not be empty: table_uri",
+        ));
+    }
+    let Some(ci) = &req.commit_info else {
+        if req.latest_backfilled_version.is_none() {
+            return Err(UcError::invalid_argument(
+                "Either commit_info or latest_backfilled_version must be defined",
+            ));
+        }
+        if req.metadata.is_some() {
+            return Err(UcError::invalid_argument(
+                "metadata shouldn't be set for backfill only commit",
+            ));
+        }
+        return Ok(());
+    };
+    for (field, value) in [
+        ("version", ci.version),
+        ("timestamp", ci.timestamp),
+        ("file_size", ci.file_size),
+        (
+            "file_modification_timestamp",
+            ci.file_modification_timestamp,
+        ),
+    ] {
+        if value <= 0 {
+            return Err(UcError::invalid_argument(format!(
+                "Field must be positive: {field}"
+            )));
+        }
+    }
+    let name = ci.file_name.as_str();
+    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+        return Err(UcError::invalid_argument(
+            "Field must be a single file name without path separators: file_name",
+        ));
+    }
+    if let Some(m) = &req.metadata {
+        let has_props = m
+            .properties
+            .as_ref()
+            .is_some_and(|p| !p.properties.is_empty());
+        let has_schema = m.schema.as_ref().is_some_and(|s| !s.columns.is_empty());
+        if m.description.is_none() && !has_props && !has_schema {
+            return Err(UcError::invalid_argument(
+                "At least one of description, properties, or schema must be set in commit.metadata",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The metadata limits every other route that writes a table's comment,
+/// properties or columns applies. Properties are checked as sent: the
+/// server's own `__` ones, kept on replace, aren't the caller's.
+fn check_metadata(state: &AppState, m: &DeltaMetadata) -> Result<(), UcError> {
+    let limits = &state.limits;
+    limits.comment("table", m.description.as_deref())?;
+    limits.properties(m.properties.as_ref().map(|p| &p.properties))?;
+    limits.columns(m.schema.as_ref().map(|s| s.columns.as_slice()))
+}
+
+/// Apply a commit's metadata to the table.
+async fn apply_metadata(state: &AppState, t: &TableRow, m: &DeltaMetadata) -> Result<(), UcError> {
+    let now = now_ms();
+    if let Some(props) = m.properties.as_ref().map(|p| &p.properties) {
+        // The commit replaces the table's properties, but not the internal
+        // ones (`__` prefix) the server keeps there for itself.
+        let mut next = props.clone();
+        next.retain(|k, _| !k.starts_with("__"));
+        for (k, v) in property::get_for_entity(&state.pool, t.id, "table").await? {
+            if k.starts_with("__") {
+                next.insert(k, v);
+            }
+        }
+        property::replace(&state.pool, t.id, "table", &next).await?;
+    }
+    let mut column_count = None;
+    if let Some(cols) = m.schema.as_ref().map(|s| &s.columns) {
+        table::delete_columns(&state.pool, t.id).await?;
+        table::insert_columns(&state.pool, &column_rows(t.id, cols)).await?;
+        column_count = Some(i32::try_from(cols.len()).unwrap_or(i32::MAX));
+    }
+    table::patch(
+        &state.pool,
+        t.id,
+        column_count,
+        m.description.as_deref(),
+        None,
+        None,
+        now,
+    )
+    .await
+}
+
+async fn insert(state: &AppState, table_id: Uuid, ci: &DeltaCommitInfo) -> Result<(), UcError> {
+    delta::insert(
+        &state.pool,
+        &DeltaCommitRow {
+            id: Uuid::now_v7(),
+            table_id,
+            commit_version: ci.version,
+            commit_filename: ci.file_name.clone(),
+            commit_filesize: ci.file_size,
+            commit_file_modification_timestamp: ci.file_modification_timestamp,
+            commit_timestamp: ci.timestamp,
+            is_backfilled_latest_commit: false,
+        },
+    )
+    .await
+    .map(drop)
 }
 
 pub async fn commit(
     State(state): State<AppState>,
     Extension(claims): Extension<Arc<UcClaims>>,
-    Json(req): Json<CommitRequest>,
-) -> Result<Json<GetCommitsResponse>, UcError> {
-    let parts: Vec<&str> = req.table_full_name.splitn(3, '.').collect();
-    let [catalog_name, schema_name, table_name] = parts.as_slice() else {
-        return Err(UcError::invalid_argument(
-            "table_full_name must be catalog.schema.table",
-        ));
-    };
-    let schema = schema::get_by_full_name(&state.pool, catalog_name, schema_name).await?;
-    let table = table::get_by_schema_and_name(&state.pool, schema.id, table_name).await?;
+    Json(req): Json<DeltaCommit>,
+) -> Result<Json<serde_json::Value>, UcError> {
+    validate(&req)?;
+    let t = get_table(&state, &req.table_id).await?;
     // As upstream: SELECT and MODIFY (OWNER implies both).
-    require_caller(&state, &claims, table.id, &[Privilege::Select]).await?;
-    require_caller(&state, &claims, table.id, &[Privilege::Modify]).await?;
-    state.limits.commit_file_name(req.file_name.as_deref())?;
+    require_caller(&state, &claims, t.id, &[Privilege::Select]).await?;
+    require_caller(&state, &claims, t.id, &[Privilege::Modify]).await?;
+    let location = managed_delta_location(&t)?;
+    if !same_location(&req.table_uri, location) {
+        return Err(UcError::invalid_argument(format!(
+            "Table URI in commit {} does not match the table path {location}",
+            req.table_uri
+        )));
+    }
+    if let Some(ci) = &req.commit_info {
+        state.limits.commit_file_name(Some(&ci.file_name))?;
+    }
+    // Before anything is written: a commit whose metadata is refused is not
+    // recorded either.
+    if let Some(m) = &req.metadata {
+        check_metadata(&state, m)?;
+    }
+    let backfill = req.latest_backfilled_version;
 
-    let row = DeltaCommitRow {
-        id: Uuid::now_v7(),
-        table_id: table.id,
-        commit_version: req.version,
-        commit_filename: req
-            .file_name
-            .unwrap_or_else(|| format!("{:020}.json", req.version)),
-        commit_filesize: req.file_size.unwrap_or(0),
-        commit_file_modification_timestamp: req
-            .file_modification_timestamp
-            .unwrap_or(req.timestamp),
-        commit_timestamp: req.timestamp,
-        is_backfilled_latest_commit: false,
+    let Some(log) = read_log(&state, t.id).await? else {
+        // The table's first commit.
+        let Some(ci) = &req.commit_info else {
+            return Err(UcError::invalid_argument(
+                "Field can not be null: commit_info in onboarding commit",
+            ));
+        };
+        insert(&state, t.id, ci).await?;
+        if let Some(m) = &req.metadata {
+            apply_metadata(&state, &t, m).await?;
+        }
+        return Ok(Json(serde_json::json!({})));
     };
-    delta::insert(&state.pool, &row).await?;
 
-    let latest = delta::latest_version(&state.pool, table.id)
-        .await?
-        .unwrap_or(-1);
-    Ok(Json(GetCommitsResponse {
-        commits_info: vec![CommitInfo {
-            version: req.version,
-            timestamp: req.timestamp,
-            operation: None,
-            file_name: row.commit_filename.clone().into(),
-            file_size: Some(row.commit_filesize),
-            file_modification_timestamp: Some(row.commit_file_modification_timestamp),
-        }],
-        latest_table_version: latest,
-    }))
+    if backfill.is_some_and(|b| b > log.latest) {
+        return Err(UcError::invalid_argument(format!(
+            "Latest backfilled version {} cannot be greater than the last commit version = {}",
+            backfill.unwrap_or_default(),
+            log.latest
+        )));
+    }
+    if let Some(ci) = &req.commit_info {
+        if ci.version <= log.latest {
+            // Taken: a replay of the accepted commit succeeds, anything else conflicts.
+            let taken =
+                delta::list_for_table(&state.pool, t.id, Some(ci.version), Some(ci.version))
+                    .await?;
+            return match taken.first() {
+                Some(r) if r.commit_filename == ci.file_name => Ok(Json(serde_json::json!({}))),
+                Some(r) => Err(UcError::new(
+                    ErrorCode::CommitVersionConflict,
+                    format!(
+                        "Commit version already accepted. Version {} was accepted with commit \
+                         file {}, but the request carried {}.",
+                        ci.version, r.commit_filename, ci.file_name
+                    ),
+                )),
+                None => Err(UcError::new(
+                    ErrorCode::CommitVersionConflict,
+                    format!(
+                        "Commit version {} already exists for this table",
+                        ci.version
+                    ),
+                )),
+            };
+        }
+        if ci.version > log.latest + 1 {
+            return Err(UcError::invalid_argument(format!(
+                "Commit version must be the next version after the latest commit {}, but got {}",
+                log.latest, ci.version
+            )));
+        }
+        let backfilled = backfill.map_or(log.backfilled, |b| b.max(log.backfilled));
+        if ci.version - backfilled > MAX_UNBACKFILLED {
+            return Err(UcError::new(
+                ErrorCode::ResourceExhausted,
+                format!("Max number of commits per table reached: {}", t.id),
+            ));
+        }
+        // A concurrent commit to the same version loses here with a 409.
+        insert(&state, t.id, ci).await?;
+        if let Some(m) = &req.metadata {
+            apply_metadata(&state, &t, m).await?;
+        }
+    }
+    if let Some(b) = backfill.filter(|b| *b > log.backfilled) {
+        delta::mark_backfilled(&state.pool, t.id, b).await?;
+    }
+    Ok(Json(serde_json::json!({})))
 }

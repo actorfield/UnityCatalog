@@ -494,9 +494,12 @@ fn request(template: &str, method: &str, ids: &Value) -> (String, Option<Value>)
         (_, "/staging-tables") => {
             json!({"name": "new", "catalog_name": SECRET, "schema_name": SECRET})
         }
-        ("POST", "/delta/preview/commits") => {
-            json!({"table_full_name": fq, "version": 0, "timestamp": 1})
+        ("GET", "/delta/preview/commits") => {
+            json!({"table_id": ids["table_id"], "table_uri": "s3://bkt/c/t", "start_version": 0})
         }
+        ("POST", "/delta/preview/commits") => json!({"table_id": ids["table_id"],
+            "table_uri": "s3://bkt/c/t", "commit_info": {"version": 1, "timestamp": 1,
+            "file_name": "1.json", "file_size": 1, "file_modification_timestamp": 1}}),
         ("POST", "/scim2/Users") => json!({"userName": "new@x.test"}),
         ("PUT", _) => json!({"userName": "someone@x.test", "active": false}),
         ("PATCH", p) if p.starts_with("/scim2/") => json!({
@@ -509,9 +512,7 @@ fn request(template: &str, method: &str, ids: &Value) -> (String, Option<Value>)
         ("PATCH", _) => json!({"comment": "x"}),
         _ => Value::Null,
     };
-    let path = if template.ends_with("/delta/preview/commits") && method == "GET" {
-        format!("{path}?table_full_name={fq}")
-    } else if method == "GET"
+    let path = if method == "GET"
         && (template.ends_with("/tables")
             || template.ends_with("/volumes")
             || template.ends_with("/functions")
@@ -657,26 +658,31 @@ async fn the_metastore_admin_cannot_be_deleted() {
 async fn select_alone_reads_commits_but_cannot_add_one() {
     use uc_auth::Authorizer;
     let rbac = RbacApp::new().await;
-    let ids = setup(&rbac).await;
-    let table: uuid::Uuid = ids["table_id"].as_str().unwrap().parse().unwrap();
+    setup(&rbac).await;
+    // Commits are for managed tables.
+    let t = admin(
+        &rbac,
+        "POST",
+        format!("{UC}/tables"),
+        json!({"name": "managed", "catalog_name": SECRET, "schema_name": SECRET,
+               "table_type": "MANAGED", "data_source_format": "DELTA", "columns": []}),
+    )
+    .await;
+    let table: uuid::Uuid = t["table_id"].as_str().unwrap().parse().unwrap();
+    let location = t["storage_location"].clone();
     let reader = rbac.user_id(STRANGER).await;
     rbac.authorizer
         .grant(reader, table, uc_types::Privilege::Select)
         .await
         .unwrap();
-    let fq = format!("{SECRET}.{SECRET}.{SECRET}");
     let uri = format!("{UC}/delta/preview/commits");
 
-    let (s, b) = rbac
-        .call(
-            STRANGER,
-            "GET",
-            &format!("{uri}?table_full_name={fq}"),
-            None,
-        )
-        .await;
+    let get = json!({"table_id": table, "table_uri": location, "start_version": 0});
+    let (s, b) = rbac.call(STRANGER, "GET", &uri, Some(get)).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    let commit = json!({"table_full_name": fq, "version": 0, "timestamp": 1});
+    let commit = json!({"table_id": table, "table_uri": location,
+        "commit_info": {"version": 1, "timestamp": 1, "file_name": "1.json", "file_size": 1,
+                        "file_modification_timestamp": 1}});
     let (s, b) = rbac
         .call(STRANGER, "POST", &uri, Some(commit.clone()))
         .await;

@@ -13,20 +13,43 @@ fn trim(url: &str) -> &str {
     url.trim_end_matches('/')
 }
 
-/// Hadoop's `s3a://` and `s3n://` name the same objects as `s3://`.
-fn same_scheme(url: &str) -> std::borrow::Cow<'_, str> {
-    match url
+/// One spelling for each location, so two names of the same place compare
+/// equal:
+/// - Hadoop's `s3a://` and `s3n://` name the same objects as `s3://`;
+/// - a local path is `file:///x`, whether written `/x`, `file:/x` (as
+///   Hadoop and Spark write it) or `file://localhost/x`.
+///
+/// A trailing `/` is kept; comparisons trim it.
+pub fn canonical(url: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = url
         .strip_prefix("s3a://")
         .or_else(|| url.strip_prefix("s3n://"))
     {
-        Some(rest) => format!("s3://{rest}").into(),
-        None => url.into(),
+        return format!("s3://{rest}").into();
     }
+    if let Some(rest) = url.strip_prefix("file://localhost/") {
+        return format!("file:///{rest}").into();
+    }
+    if let Some(rest) = url.strip_prefix("file:") {
+        if rest.starts_with('/') && !rest.starts_with("//") {
+            return format!("file://{rest}").into();
+        }
+        return url.into();
+    }
+    if url.starts_with('/') {
+        return format!("file://{url}").into();
+    }
+    url.into()
+}
+
+/// The same location, by [`canonical`], ignoring a trailing `/`.
+pub fn same_location(a: &str, b: &str) -> bool {
+    trim(&canonical(a)) == trim(&canonical(b))
 }
 
 /// `path` is `base` or below it.
 pub fn is_within(path: &str, base: &str) -> bool {
-    let (path, base) = (same_scheme(path), same_scheme(base));
+    let (path, base) = (canonical(path), canonical(base));
     let (path, base) = (trim(&path), trim(&base));
     if base.is_empty() {
         return false;
@@ -160,6 +183,26 @@ mod tests {
         assert!(!is_within("s3://b/org", "s3://b/org/x"));
         assert!(!is_within("s3://b-other/x", "s3://b"));
         assert!(!is_within("s3://b/x", ""));
+    }
+
+    #[test]
+    fn local_paths_have_one_spelling() {
+        for same in [
+            "file:/w/t",
+            "file:///w/t",
+            "file://localhost/w/t",
+            "/w/t",
+            "file:///w/t/",
+        ] {
+            assert!(same_location(same, "file:///w/t"), "{same}");
+        }
+        assert!(same_location("s3a://b/t", "s3://b/t"));
+        assert!(!same_location("file:///w/t2", "file:///w/t"));
+        assert!(
+            !same_location("file://host/w/t", "file:///w/t"),
+            "another host"
+        );
+        assert!(is_within("file:/w/t/part-0", "file:///w"));
     }
 
     #[test]

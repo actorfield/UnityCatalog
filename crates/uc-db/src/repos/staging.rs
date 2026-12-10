@@ -57,7 +57,9 @@ pub async fn get_by_location(store: &Store, location: &str) -> Result<StagingTab
         .iter(EntityKind::StagingTable)
         .map(row_of)
         .collect::<Result<Vec<_>, _>>()?;
-    hits.retain(|s| s.staging_location == location);
+    // Clients send the location back in their own spelling (Spark writes
+    // `file:/x` for `file:///x`).
+    hits.retain(|s| super::location::same_location(&s.staging_location, location));
     hits.sort_by_key(|s| s.id);
     hits.into_iter().next().ok_or_else(|| {
         UcError::new(

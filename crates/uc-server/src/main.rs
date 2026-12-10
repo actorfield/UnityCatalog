@@ -65,7 +65,10 @@ struct Args {
     /// On by default: S3-scheme credentials are the common case, so vending is
     /// the normal path rather than an opt-in. Pass
     /// --enable-aws-credentials=false to disable.
-    #[arg(long, default_value_t = true)]
+    // A bool flag is a switch by default, which refuses `=false`; take a value,
+    // and treat the bare flag as true.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set,
+          num_args = 0..=1, default_missing_value = "true")]
     enable_aws_credentials: bool,
 
     /// Deterministic OIDC `sub` of a "bootstrap operator" principal to grant
@@ -524,4 +527,26 @@ async fn fetch_oidc_jwks(issuer: &str) -> anyhow::Result<JwkSet> {
         .await
         .context("JWKS response not valid JSON")?;
     Ok(jwks)
+}
+
+#[cfg(test)]
+#[allow(clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn aws(flags: &[&str]) -> bool {
+        let argv = ["uc-server"].iter().chain(flags);
+        Args::try_parse_from(argv)
+            .map(|a| a.enable_aws_credentials)
+            .unwrap_or_else(|e| panic!("{flags:?}: {e}"))
+    }
+
+    #[test]
+    fn aws_credentials_flag_takes_true_or_false() {
+        assert!(aws(&[]));
+        assert!(aws(&["--enable-aws-credentials"]));
+        assert!(aws(&["--enable-aws-credentials=true"]));
+        assert!(!aws(&["--enable-aws-credentials=false"]));
+        assert!(!aws(&["--enable-aws-credentials", "false"]));
+    }
 }

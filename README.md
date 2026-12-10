@@ -107,9 +107,13 @@ Requires the server to be running and seeded first.
 | Delta Commits | list, commit |
 | Temp Credentials | table, volume, model-version, function, path |
 
-### Delta Protocol API — `/delta/v1/*`
+### Delta REST API — not served
 
-Config negotiation, table CRUD, CCv2 coordinated commits (`add-commit`, `set-properties`, `set-protocol`, `set-columns`, `set-partition-columns`, `set-domain-metadata`), rename, metrics, staging tables, credential vending.
+The Delta REST API (`/api/2.1/unity-catalog/delta/v1/*`) is not served: its
+handlers don't yet authorize the caller or follow the upstream spec. Until they
+do, point Spark's Unity Catalog connector at the catalog API with
+`spark.sql.catalog.<name>.deltaRestApi.enabled=false`; managed Delta tables then
+go through staging tables and the Delta commits API above.
 
 ### Control API — `/api/1.0/unity-control/*`
 

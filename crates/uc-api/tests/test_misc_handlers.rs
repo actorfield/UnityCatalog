@@ -163,83 +163,231 @@ async fn temp_model_version_credentials() {
 
 // ── Delta Commits ─────────────────────────────────────────────────────────────
 
-#[tokio::test]
-async fn delta_commits_get_and_post() {
-    let (app, _) = build_test_app().await;
-    setup(&app).await;
+/// A managed Delta table; returns (table_id, storage_location).
+async fn managed_table(app: &axum::Router, name: &str) -> (String, String) {
     post(
-        &app,
+        app,
+        &format!("{UC}/catalogs"),
+        json!({"name": "commits_cat", "storage_root": "file:///tmp/uc-commits/"}),
+    )
+    .await;
+    post(
+        app,
+        &format!("{UC}/schemas"),
+        json!({"name": "s", "catalog_name": "commits_cat"}),
+    )
+    .await;
+    let (s, t) = post(
+        app,
         &format!("{UC}/tables"),
-        json!({
-            "name":"commits_t","catalog_name":"misc_cat","schema_name":"misc_sch",
-            "table_type":"EXTERNAL","data_source_format":"DELTA",
-            "storage_location":"/tmp/commits_t","columns":[]
-        }),
+        json!({"name": name, "catalog_name": "commits_cat", "schema_name": "s",
+               "table_type": "MANAGED", "data_source_format": "DELTA", "columns": []}),
     )
     .await;
-
-    // GET with no commits
-    let (s, body) = get(
-        &app,
-        &format!("{UC}/delta/preview/commits?table_full_name=misc_cat.misc_sch.commits_t"),
+    assert_eq!(s, StatusCode::OK, "{t}");
+    (
+        t["table_id"].as_str().unwrap().to_owned(),
+        t["storage_location"].as_str().unwrap().to_owned(),
     )
-    .await;
-    assert_eq!(s, StatusCode::OK);
-    // No commits yet — latest_table_version is -1 or 0 depending on impl
-    assert!(body["latest_table_version"].as_i64().unwrap_or(-2) <= 0);
-    assert_eq!(body["commits_info"].as_array().unwrap().len(), 0);
+}
 
-    // POST a commit
-    let (s, body) = post(
-        &app,
+fn commit_info(version: i64) -> serde_json::Value {
+    json!({"version": version, "timestamp": 1_700_000_000_000_i64,
+           "file_name": format!("{version:020}.uuid.json"), "file_size": 512,
+           "file_modification_timestamp": 1_700_000_000_000_i64})
+}
+
+async fn commits(
+    app: &axum::Router,
+    id: &str,
+    uri: &str,
+    start: i64,
+) -> (StatusCode, serde_json::Value) {
+    get_with_body(
+        app,
         &format!("{UC}/delta/preview/commits"),
-        json!({
-            "table_full_name": "misc_cat.misc_sch.commits_t",
-            "version": 1,
-            "timestamp": 1700000000000_i64,
-            "file_name": "00001.json",
-            "file_size": 512,
-            "file_modification_timestamp": 1700000000000_i64
-        }),
+        json!({"table_id": id, "table_uri": uri, "start_version": start}),
     )
-    .await;
-    assert_eq!(s, StatusCode::OK);
-    assert_eq!(body["latest_table_version"], 1);
-    assert_eq!(body["commits_info"][0]["version"], 1);
-    assert_eq!(body["commits_info"][0]["file_name"], "00001.json");
-    assert_eq!(body["commits_info"][0]["file_size"], 512);
+    .await
+}
 
-    // GET now shows the commit
-    let (_, after) = get(
-        &app,
-        &format!("{UC}/delta/preview/commits?table_full_name=misc_cat.misc_sch.commits_t"),
-    )
-    .await;
-    assert_eq!(after["latest_table_version"], 1);
-    assert_eq!(after["commits_info"].as_array().unwrap().len(), 1);
+fn versions(body: &serde_json::Value) -> Vec<i64> {
+    body["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["version"].as_i64().unwrap())
+        .collect()
 }
 
 #[tokio::test]
-async fn delta_commits_duplicate_version_returns_409() {
+async fn delta_commits_get_and_post() {
     let (app, _) = build_test_app().await;
-    setup(&app).await;
-    post(
+    let (id, uri) = managed_table(&app, "t").await;
+    let post_uri = format!("{UC}/delta/preview/commits");
+
+    let (s, body) = commits(&app, &id, &uri, 0).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["latest_table_version"], 0, "no commits yet");
+    assert!(versions(&body).is_empty());
+
+    // The first commit carries metadata.
+    let (s, body) = post(
         &app,
-        &format!("{UC}/tables"),
-        json!({
-            "name":"dup_commits_t","catalog_name":"misc_cat","schema_name":"misc_sch",
-            "table_type":"EXTERNAL","data_source_format":"DELTA",
-            "storage_location":"/tmp/dup_commits_t","columns":[]
-        }),
+        &post_uri,
+        json!({"table_id": id, "table_uri": uri, "commit_info": commit_info(1),
+               "metadata": {"description": "events",
+                            "schema": {"columns": [{"name": "id", "type_text": "int",
+                                                    "type_name": "INT", "type_json": "{}",
+                                                    "position": 0, "nullable": true}]},
+                            "properties": {"properties": {"delta.feature": "x"}}}}),
     )
     .await;
-    let commit = json!({
-        "table_full_name":"misc_cat.misc_sch.dup_commits_t",
-        "version":1,"timestamp":1000000_i64,"file_size":100
-    });
-    post(&app, &format!("{UC}/delta/preview/commits"), commit.clone()).await;
-    let (s, _) = post(&app, &format!("{UC}/delta/preview/commits"), commit).await;
-    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({}));
+    let (_, t) = get(&app, &format!("{UC}/tables/commits_cat.s.t")).await;
+    assert_eq!(t["comment"], "events");
+    assert_eq!(t["columns"][0]["name"], "id");
+    assert_eq!(t["properties"]["delta.feature"], "x");
+
+    let (s, body) = commits(&app, &id, &uri, 0).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["latest_table_version"], 1);
+    assert_eq!(body["commits"][0], commit_info(1));
+
+    // A replay of the accepted commit succeeds; another file at that version conflicts.
+    let replay = json!({"table_id": id, "table_uri": uri, "commit_info": commit_info(1)});
+    let (s, body) = post(&app, &post_uri, replay).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let mut other = commit_info(1);
+    other["file_name"] = json!("other.json");
+    let (s, body) = post(
+        &app,
+        &post_uri,
+        json!({"table_id": id, "table_uri": uri, "commit_info": other}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+
+    // Versions are consecutive.
+    let (s, body) = post(
+        &app,
+        &post_uri,
+        json!({"table_id": id, "table_uri": uri, "commit_info": commit_info(3)}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
+async fn delta_commits_reject_bad_requests() {
+    let (app, _) = build_test_app().await;
+    setup(&app).await;
+    let (id, uri) = managed_table(&app, "t").await;
+    let post_uri = format!("{UC}/delta/preview/commits");
+    let (_, ext) = post(
+        &app,
+        &format!("{UC}/tables"),
+        json!({"name": "ext", "catalog_name": "misc_cat", "schema_name": "misc_sch",
+               "table_type": "EXTERNAL", "data_source_format": "DELTA",
+               "storage_location": "/tmp/commits_ext", "columns": []}),
+    )
+    .await;
+    let ext_id = ext["table_id"].as_str().unwrap();
+
+    let bad = [
+        json!({"table_id": ext_id, "table_uri": "/tmp/commits_ext", "commit_info": commit_info(1)}),
+        json!({"table_id": id, "table_uri": "file:///elsewhere", "commit_info": commit_info(1)}),
+        json!({"table_id": "not-a-uuid", "table_uri": uri, "commit_info": commit_info(1)}),
+        json!({"table_id": id, "table_uri": uri}),
+        json!({"table_id": id, "table_uri": uri, "latest_backfilled_version": 1}),
+        json!({"table_id": id, "table_uri": uri, "commit_info": commit_info(0)}),
+        json!({"table_id": id, "table_uri": uri,
+               "commit_info": {"version": 1, "timestamp": 1, "file_name": "../1.json",
+                               "file_size": 1, "file_modification_timestamp": 1}}),
+        json!({"table_id": id, "table_uri": uri, "commit_info": commit_info(1),
+               "metadata": {}}),
+    ];
+    for body in bad {
+        let (s, b) = post(&app, &post_uri, body.clone()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body} -> {b}");
+    }
+    // The spelling Spark uses for a local path is the same table.
+    let local = uri.replacen("file:///", "file:/", 1);
+    let (s, b) = post(
+        &app,
+        &post_uri,
+        json!({"table_id": id, "table_uri": local, "commit_info": commit_info(1)}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let (s, _) = commits(&app, ext_id, "/tmp/commits_ext", 0).await;
+    assert_eq!(
+        s,
+        StatusCode::BAD_REQUEST,
+        "external tables have no commits"
+    );
+    let (s, _) = commits(&app, &id, &uri, -1).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = get(&app, &post_uri).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "a GET needs its body");
+    let (s, _) = commits(&app, &uuid::Uuid::nil().to_string(), &uri, 0).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn delta_commits_backfill_and_limit() {
+    let (app, _) = build_test_app().await;
+    let (id, uri) = managed_table(&app, "t").await;
+    let post_uri = format!("{UC}/delta/preview/commits");
+    let add = |v: i64| json!({"table_id": id, "table_uri": uri, "commit_info": commit_info(v)});
+
+    // Ten unbackfilled commits is the limit.
+    for v in 1..=10 {
+        let (s, b) = post(&app, &post_uri, add(v)).await;
+        assert_eq!(s, StatusCode::OK, "v{v}: {b}");
+    }
+    let (s, b) = post(&app, &post_uri, add(11)).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{b}");
+
+    // Reporting a backfill in the same request makes room.
+    let mut with_backfill = add(11);
+    with_backfill["latest_backfilled_version"] = json!(3);
+    let (s, b) = post(&app, &post_uri, with_backfill).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (_, b) = commits(&app, &id, &uri, 0).await;
+    assert_eq!(versions(&b), (4..=11).rev().collect::<Vec<_>>());
+    assert_eq!(b["latest_table_version"], 11);
+
+    // A range, and a page that starts above the oldest.
+    let (_, b) = get_with_body(
+        &app,
+        &post_uri,
+        json!({"table_id": id, "table_uri": uri, "start_version": 6, "end_version": 7}),
+    )
+    .await;
+    assert_eq!(versions(&b), vec![7, 6]);
+
+    // Backfill only: never beyond the latest; backfilling all of it empties the list.
+    let only = |b: i64| json!({"table_id": id, "table_uri": uri, "latest_backfilled_version": b});
+    let (s, b) = post(&app, &post_uri, only(12)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    let (s, b) = post(&app, &post_uri, only(11)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (_, b) = commits(&app, &id, &uri, 0).await;
+    assert!(versions(&b).is_empty(), "{b}");
+    assert_eq!(b["latest_table_version"], 11);
+    // An older backfill report changes nothing.
+    let (s, _) = post(&app, &post_uri, only(5)).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, b) = commits(&app, &id, &uri, 0).await;
+    assert!(versions(&b).is_empty(), "{b}");
+
+    let (s, b) = post(&app, &post_uri, add(12)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (_, b) = commits(&app, &id, &uri, 0).await;
+    assert_eq!(versions(&b), vec![12]);
 }
 
 // ── Delta API Credentials ─────────────────────────────────────────────────────
