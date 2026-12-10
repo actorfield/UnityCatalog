@@ -39,6 +39,10 @@ pub async fn create(
         require(&state, user.id, schema.id, Privilege::CreateVolume).await?;
     }
     validate_sql_name(&req.name)?;
+    let limits = &state.limits;
+    limits.comment("volume", req.comment.as_deref())?;
+    limits.properties(req.properties.as_ref())?;
+    limits.storage_location(req.storage_location.as_deref())?;
     // MANAGED or EXTERNAL, a location the caller names gets credentials later.
     if let Some(ref loc) = req.storage_location {
         authorize_location(&state, &claims, loc, LocationUse::Volume).await?;
@@ -190,6 +194,8 @@ pub async fn update(
         TransferTo::Anyone,
     )
     .await?;
+    state.limits.comment("volume", req.comment.as_deref())?;
+    state.limits.properties(req.properties.as_ref())?;
     let row = volume::update(
         &state.pool,
         existing.id,

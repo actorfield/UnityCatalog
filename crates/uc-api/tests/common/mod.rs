@@ -19,7 +19,10 @@ use axum::{
 use serde_json::Value;
 use std::sync::Arc;
 use tower::ServiceExt;
-use uc_api::{catalog_api, control_api, delta_api, middleware::auth_middleware, state::AppState};
+use uc_api::{
+    catalog_api, control_api, delta_api, limits::Limits, middleware::auth_middleware,
+    state::AppState,
+};
 use uc_auth::{AllowingAuthorizer, OidcConfig};
 use uc_credentials::CloudCredentialVendor;
 use uc_db::{store::memory::MemoryLog, AnyPool};
@@ -27,6 +30,11 @@ use uc_db::{store::memory::MemoryLog, AnyPool};
 /// Build a test app over an in-memory log store, with AllowingAuthorizer
 /// (no-auth mode).
 pub async fn build_test_app() -> (Router, AnyPool) {
+    build_test_app_with_limits(Limits::default()).await
+}
+
+/// [`build_test_app`] with the given metadata limits in place of the defaults.
+pub async fn build_test_app_with_limits(limits: Limits) -> (Router, AnyPool) {
     let pool = AnyPool::open(Arc::new(MemoryLog::new()))
         .await
         .expect("in-memory log store");
@@ -47,7 +55,8 @@ pub async fn build_test_app() -> (Router, AnyPool) {
         false, // no-auth
         config_dir,
         None, // no OIDC in tests
-    );
+    )
+    .with_limits(limits);
 
     let app = Router::new()
         .merge(catalog_api::router(state.clone()))

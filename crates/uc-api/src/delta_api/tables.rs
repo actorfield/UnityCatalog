@@ -57,6 +57,10 @@ pub async fn create_table(
     Json(req): Json<DeltaCreateTableRequest>,
 ) -> Result<Json<DeltaLoadTableResponse>, UcError> {
     let schema_row = schema::get_by_full_name(&state.pool, &catalog, &schema).await?;
+    let limits = &state.limits;
+    limits.properties(req.properties.as_ref())?;
+    limits.delta_columns(req.columns.as_ref(), req.partition_columns.as_deref())?;
+    limits.storage_location(req.location.as_deref())?;
     let id = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp_millis();
     let table_type = req
@@ -189,6 +193,10 @@ pub async fn update_table(
                 }
             }
         }
+    }
+
+    for update in &req.updates {
+        state.limits.delta_update(update)?;
     }
 
     // Process all CCv2 update types

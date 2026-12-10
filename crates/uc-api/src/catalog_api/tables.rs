@@ -40,6 +40,11 @@ pub async fn create(
     }
 
     validate_sql_name(&req.name)?;
+    let limits = &state.limits;
+    limits.comment("table", req.comment.as_deref())?;
+    limits.properties(req.properties.as_ref())?;
+    limits.columns(req.columns.as_deref())?;
+    limits.storage_location(req.storage_location.as_deref())?;
     let now = now_ms();
     let caller = auth_sub(&state, &claims).map(String::from);
 

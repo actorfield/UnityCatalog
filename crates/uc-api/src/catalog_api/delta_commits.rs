@@ -88,6 +88,7 @@ pub async fn commit(
     // As upstream: SELECT and MODIFY (OWNER implies both).
     require_caller(&state, &claims, table.id, &[Privilege::Select]).await?;
     require_caller(&state, &claims, table.id, &[Privilege::Modify]).await?;
+    state.limits.commit_file_name(req.file_name.as_deref())?;
 
     let row = DeltaCommitRow {
         id: Uuid::now_v7(),
