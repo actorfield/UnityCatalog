@@ -15,6 +15,12 @@ use uuid::Uuid;
 
 // ── CLI args ──────────────────────────────────────────────────────────────────
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum MigratePrincipals {
+    Report,
+    Apply,
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "uc-server", about = "Unity Catalog server (Rust)")]
 struct Args {
@@ -90,6 +96,12 @@ struct Args {
 
     #[arg(long, default_value = "info")]
     log_level: String,
+
+    /// Rewrite securables' owner, created_by and updated_by from names to user
+    /// ids (actorfield/UnityCatalog#25), print what changed or would, and
+    /// exit. `report` writes nothing; `apply` writes it in one commit.
+    #[arg(long, value_enum)]
+    migrate_principals: Option<MigratePrincipals>,
 
     /// Runtimes a function may name as its `external_language`, besides SQL
     /// (comma-separated or repeated). Unset: any, as upstream. The server
@@ -248,6 +260,10 @@ async fn main() -> anyhow::Result<()> {
         );
         pool
     };
+
+    if let Some(mode) = args.migrate_principals {
+        return migrate_principals(&pool, mode).await;
+    }
 
     // ── 3. Metastore initialization ───────────────────────────────────────────
     let metastore = metastore::get_or_init(&pool, "unity-catalog")
@@ -434,6 +450,33 @@ async fn shutdown_signal() {
         () = ctrl_c => info!("interrupt received, draining"),
         () = terminate => info!("SIGTERM received, draining"),
     }
+}
+
+/// Run the #25 migration and print its report.
+async fn migrate_principals(pool: &AnyPool, mode: MigratePrincipals) -> anyhow::Result<()> {
+    let apply = mode == MigratePrincipals::Apply;
+    let report = uc_db::repos::principals::migrate(pool, apply).await?;
+    let verb = if apply { "rewrote" } else { "would rewrite" };
+    for (f, user) in &report.rewritten {
+        println!(
+            "{verb}\t{:?} {}\t{}\t{} -> {user}",
+            f.kind, f.id, f.field, f.name
+        );
+    }
+    for f in &report.unresolved {
+        println!("unresolved\t{:?} {}\t{}\t{}", f.kind, f.id, f.field, f.name);
+    }
+    for u in &report.without_external_id {
+        let email = u.email.as_deref().unwrap_or("-");
+        println!("no external_id\tuser {}\t{}\t{email}", u.id, u.name);
+    }
+    println!(
+        "{verb} {}, unresolved {}, users without external_id {}",
+        report.rewritten.len(),
+        report.unresolved.len(),
+        report.without_external_id.len()
+    );
+    Ok(())
 }
 
 // ── Log-structured store ────────────────────────────────────────────────────────
