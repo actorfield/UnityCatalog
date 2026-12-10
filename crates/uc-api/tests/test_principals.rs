@@ -339,6 +339,65 @@ async fn catalogs_schemas_and_models_record_an_owner() {
     }
 }
 
+/// The owner a securable shows is the principal its OWNER grant is listed
+/// under, for a user with an email and for one without.
+#[tokio::test]
+async fn owner_on_get_and_the_owner_grant_name_the_same_principal() {
+    let app = setup().await;
+    let (s, b) = grant(
+        &app,
+        json!([
+            {"principal": "ann@x.test", "add": ["OWNER"], "remove": []},
+            {"principal": "svc", "add": ["OWNER"], "remove": []},
+        ]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    for (caller, schema) in [("ann-sub", "a"), ("svc", "v")] {
+        ok(
+            &app,
+            caller,
+            "POST",
+            &format!("{UC}/schemas"),
+            Some(json!({"name": schema, "catalog_name": "c"})),
+        )
+        .await;
+        let got = ok(
+            &app,
+            ADMIN,
+            "GET",
+            &format!("{UC}/schemas/c.{schema}"),
+            None,
+        )
+        .await;
+        let perms = ok(
+            &app,
+            ADMIN,
+            "GET",
+            &format!("{UC}/permissions/schema/c.{schema}"),
+            None,
+        )
+        .await;
+        let owners: Vec<&str> = perms["privilege_assignments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| {
+                a["privileges"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("OWNER"))
+            })
+            .map(|a| a["principal"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            owners,
+            [got["owner"].as_str().unwrap()],
+            "{caller}: {perms}"
+        );
+    }
+}
+
 /// A name written before ids were stored is shown as it was written.
 #[tokio::test]
 async fn a_value_from_before_ids_is_shown_as_stored() {
