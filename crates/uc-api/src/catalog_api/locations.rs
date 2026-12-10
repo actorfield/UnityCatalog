@@ -144,6 +144,40 @@ pub enum PathAccess {
     CreateTable,
 }
 
+/// What a caller needs on the securable holding a path.
+enum Need {
+    /// Any one of these (OWNER and ALL_PRIVILEGES implied by the hierarchy).
+    Any(&'static [Privilege]),
+    /// READ_VOLUME and WRITE_VOLUME, as upstream (OWNER implies both).
+    VolumeWrite,
+}
+
+impl Need {
+    async fn met(&self, state: &AppState, user_id: Uuid, id: Uuid) -> Result<bool, UcError> {
+        match self {
+            Self::Any(p) => state.authorizer.authorize_any(user_id, id, p).await,
+            Self::VolumeWrite => super::helpers::can_write_volume(state, user_id, id).await,
+        }
+    }
+}
+
+impl std::fmt::Display for Need {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Any(p) => {
+                for (i, x) in p.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" or ")?;
+                    }
+                    f.write_str(x.as_casbin_str())?;
+                }
+                Ok(())
+            }
+            Self::VolumeWrite => f.write_str("READ_VOLUME and WRITE_VOLUME"),
+        }
+    }
+}
+
 /// Authorize path credentials for `url`, as upstream does: if a securable
 /// holds the path, its own privilege decides (the privilege its own credential
 /// endpoint asks for); only a path no securable holds falls back to
@@ -188,13 +222,16 @@ pub async fn authorize_path(
         .filter(|o| !is_area(o))
         .max_by_key(|o| o.url.trim_end_matches('/').len());
     if let Some(o) = holder {
-        let (privilege, what) = match (o.kind, write) {
-            ("table", false) => (Privilege::Select, "table"),
-            ("table", true) => (Privilege::Modify, "table"),
-            ("volume", false) => (Privilege::ReadVolume, "volume"),
-            ("volume", true) => (Privilege::WriteVolume, "volume"),
-            ("registered model", false) => (Privilege::Execute, "registered model"),
-            ("registered model", true) => (Privilege::Owner, "registered model"),
+        let need = match (o.kind, write) {
+            ("table", false) => Need::Any(&[Privilege::Select]),
+            ("table", true) => Need::Any(&[Privilege::Modify]),
+            ("volume", false) => Need::Any(&[Privilege::ReadVolume]),
+            ("volume", true) => Need::VolumeWrite,
+            ("registered model", false) => Need::Any(&[Privilege::Execute]),
+            ("registered model", true) => Need::Any(&[Privilege::Owner]),
+            // MANAGE edits a function's content, so it reads it too.
+            ("function", false) => Need::Any(&[Privilege::Execute, Privilege::Manage]),
+            ("function", true) => Need::Any(&[Privilege::Owner, Privilege::Manage]),
             // A staging table's credentials come from its own endpoint, for
             // its creator only.
             _ => {
@@ -204,28 +241,12 @@ pub async fn authorize_path(
                 )))
             }
         };
-        // A volume write needs READ_VOLUME too, as upstream (OWNER implies
-        // both).
-        let volume_write = (o.kind, write) == ("volume", true);
-        let allowed = if volume_write {
-            super::helpers::can_write_volume(state, user_id, o.id).await?
-        } else {
-            state
-                .authorizer
-                .authorize(user_id, o.id, privilege.clone())
-                .await?
-        };
-        let needed = if volume_write {
-            "READ_VOLUME and WRITE_VOLUME"
-        } else {
-            privilege.as_casbin_str()
-        };
-        return if allowed {
+        return if need.met(state, user_id, o.id).await? {
             Ok(())
         } else {
             Err(UcError::permission_denied(format!(
-                "{needed} on the {what} at '{}' is required for path '{url}'",
-                o.url
+                "{need} on the {} at '{}' is required for path '{url}'",
+                o.kind, o.url
             )))
         };
     }

@@ -734,6 +734,73 @@ async fn path_credentials_answer_to_the_securable_at_the_path() {
     assert_authorized(&path_creds(&rbac, MEMBER, "s3://bkt/data/t/p", "READ").await);
 }
 
+/// MEMBER's function `c.s.f`, with `reader` holding EXECUTE and `editor`
+/// MANAGE on it. Returns its location.
+async fn function_with_reader_and_editor(rbac: &RbacApp) -> String {
+    let (s, b) = create_function(rbac, "c", "f", json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let id = b["function_id"].as_str().unwrap().parse().unwrap();
+    for (who, p) in [
+        ("reader", Privilege::Execute),
+        ("editor", Privilege::Manage),
+    ] {
+        let u = rbac.user_id(who).await;
+        rbac.authorizer.grant(u, id, p).await.unwrap();
+    }
+    b["storage_location"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn path_credentials_inside_a_function_answer_to_the_functions_privilege() {
+    let rbac = setup().await;
+    let loc = function_with_reader_and_editor(&rbac).await;
+    let inside = format!("{loc}/_delta_log/0.json");
+    for (sub, read, write) in [
+        ("reader", true, false),
+        ("editor", true, true),
+        (MEMBER, true, true),
+        ("outsider", false, false),
+    ] {
+        for (op, want) in [("READ", read), ("READ_WRITE", write)] {
+            let r = path_creds(&rbac, sub, &inside, op).await;
+            if want {
+                assert_authorized(&r);
+            } else {
+                assert_denied(&r, "on the function at");
+            }
+        }
+    }
+    // The editor's MANAGE is not a read grant elsewhere: only this function.
+    let r = path_creds(&rbac, "editor", "s3://bkt/c/schemas/x", "READ").await;
+    assert_eq!(r.0, StatusCode::FORBIDDEN, "{}", r.1);
+}
+
+#[tokio::test]
+async fn nothing_may_be_created_over_a_functions_location() {
+    let rbac = setup().await;
+    grant_on_root(&rbac, Privilege::CreateExternalTable).await;
+    grant_on_root(&rbac, Privilege::CreateExternalVolume).await;
+    let loc = function_with_reader_and_editor(&rbac).await;
+    for url in [loc.clone(), format!("{loc}/sub")] {
+        let r = path_creds(&rbac, MEMBER, &url, "PATH_CREATE_TABLE").await;
+        assert_denied(&r, "overlaps the location of a");
+        assert_eq!(
+            create_table(&rbac, MEMBER, "t", &url).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            create_volume(&rbac, MEMBER, "v", "EXTERNAL", &url).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    // The function's location is one of the owners a claim is checked against.
+    let snap_owners = uc_db::repos::location::find_overlapping(&rbac.pool, &loc).await;
+    assert!(
+        snap_owners.iter().any(|o| o.kind == "function"),
+        "{snap_owners:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_path_outside_any_securable_needs_the_files_privilege() {
     let rbac = setup().await;
