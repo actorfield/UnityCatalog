@@ -856,6 +856,13 @@ pub struct GenerateTemporaryVolumeCredential {
     pub operation: CredentialOperation,
 }
 
+/// `READ` or `READ_WRITE` on a function's storage location.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GenerateTemporaryFunctionCredential {
+    pub function_id: Uuid,
+    pub operation: CredentialOperation,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GenerateTemporaryModelVersionCredential {
     pub catalog_name: String,

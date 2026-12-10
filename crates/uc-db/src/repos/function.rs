@@ -92,6 +92,13 @@ pub async fn get_by_schema_and_name(
         .and_then(fn_of)
 }
 
+pub async fn get_by_id(store: &Store, id: Uuid) -> Result<FunctionRow, UcError> {
+    let snap = store.snapshot().await;
+    snap.get(EntityKind::Function, id)
+        .ok_or_else(|| UcError::new(ErrorCode::NotFound, format!("Function '{}' not found", id)))
+        .and_then(fn_of)
+}
+
 /// uc_function_parameters has no UNIQUE constraint, so there is no natural-key
 /// index to ride on and this scans. Parameter counts are small and bounded by
 /// the function signature; a secondary index would cost more than it saves.

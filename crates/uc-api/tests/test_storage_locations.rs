@@ -775,6 +775,79 @@ async fn path_credentials_inside_a_function_answer_to_the_functions_privilege() 
     assert_eq!(r.0, StatusCode::FORBIDDEN, "{}", r.1);
 }
 
+async fn function_creds(rbac: &RbacApp, sub: &str, id: &str, op: &str) -> (StatusCode, Value) {
+    rbac.call(
+        sub,
+        "POST",
+        &format!("{UC}/temporary-function-credentials"),
+        Some(json!({"function_id": id, "operation": op})),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn function_credentials_follow_execute_and_manage() {
+    let rbac = setup().await;
+    let loc = function_with_reader_and_editor(&rbac).await;
+    let id = loc.rsplit('/').next().unwrap().to_string();
+    let inside = format!("{loc}/_delta_log/0.json");
+    let allowed = |r: (StatusCode, Value)| {
+        if is_authorized(&r) {
+            true
+        } else {
+            assert_eq!(r.0, StatusCode::FORBIDDEN, "{}", r.1);
+            assert_eq!(r.1["error_code"], "PERMISSION_DENIED", "{}", r.1);
+            false
+        }
+    };
+    for (sub, want) in [
+        ("reader", (true, false)),
+        ("editor", (true, true)),
+        (MEMBER, (true, true)),
+        ("outsider", (false, false)),
+    ] {
+        let got = (
+            allowed(function_creds(&rbac, sub, &id, "READ").await),
+            allowed(function_creds(&rbac, sub, &id, "READ_WRITE").await),
+        );
+        assert_eq!(got, want, "{sub}");
+        let by_path = (
+            allowed(path_creds(&rbac, sub, &inside, "READ").await),
+            allowed(path_creds(&rbac, sub, &inside, "READ_WRITE").await),
+        );
+        assert_eq!(by_path, want, "{sub}: function vs path credentials");
+    }
+    for op in ["READ_VOLUME", "PATH_READ", "WRITE_VOLUME"] {
+        let (s, b) = function_creds(&rbac, MEMBER, &id, op).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{op}: {b}");
+    }
+}
+
+#[tokio::test]
+async fn a_function_without_storage_gets_no_credentials() {
+    let rbac = setup().await;
+    for (path, body) in [
+        ("catalogs", json!({"name": "bare"})),
+        ("schemas", json!({"name": "s", "catalog_name": "bare"})),
+    ] {
+        let (s, b) = rbac
+            .call(ADMIN, "POST", &format!("{UC}/{path}"), Some(body))
+            .await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+    }
+    let (_, b) = create_function(&rbac, "bare", "f", json!({})).await;
+    let id = b["function_id"].as_str().unwrap();
+    let (s, b) = function_creds(&rbac, ADMIN, id, "READ").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(
+        b["message"]
+            .as_str()
+            .unwrap()
+            .contains("no storage location"),
+        "{b}"
+    );
+}
+
 #[tokio::test]
 async fn nothing_may_be_created_over_a_functions_location() {
     let rbac = setup().await;
