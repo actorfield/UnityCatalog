@@ -12,6 +12,11 @@ pub enum CredentialOperation {
     /// on a versioned bucket a delete marker would hide the object from
     /// everyone, so deleting stays with the volume's privilege.
     WriteVersions,
+    /// One object's key, for the owner of the securable holding it: read,
+    /// write and delete it, delete any of its versions, and list them. Only
+    /// vended when asked for, so `ReadWrite` (Delta and volume writers) never
+    /// gains `DeleteObjectVersion`.
+    ManageVersions,
 }
 
 #[derive(Debug, Clone)]

@@ -880,6 +880,9 @@ pub enum CredentialOperation {
     PathReadWrite,
     /// Credentials to create an external table at a path no securable holds.
     PathCreateTable,
+    /// Owner only: one object's versions, to delete one or purge the object
+    /// on a versioned bucket. Never part of `READ_WRITE`.
+    PathManageVersions,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

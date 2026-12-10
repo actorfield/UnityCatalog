@@ -196,9 +196,10 @@ pub async fn path_credentials(
             Op::Read | Op::PathRead => PathAccess::Read,
             Op::ReadWrite | Op::PathReadWrite => PathAccess::Write,
             Op::PathCreateTable => PathAccess::CreateTable,
+            Op::PathManageVersions => PathAccess::ManageVersions,
             _ => {
                 return Err(UcError::invalid_argument(
-                    "a path operation is one of READ, READ_WRITE, PATH_READ, PATH_READ_WRITE, PATH_CREATE_TABLE",
+                    "a path operation is one of READ, READ_WRITE, PATH_READ, PATH_READ_WRITE, PATH_CREATE_TABLE, PATH_MANAGE_VERSIONS",
                 ))
             }
         };
@@ -209,6 +210,11 @@ pub async fn path_credentials(
         // Authorized by a file object only: that key and its versions, and
         // no delete, which on a versioned bucket would hide it from everyone.
         (PathGrant::FileObject, CredentialOperation::Read) => CredentialOperation::ReadVersions,
+        (PathGrant::FileObject, CredentialOperation::ManageVersions) => {
+            return Err(UcError::permission_denied(
+                "a file object grant never manages versions",
+            ))
+        }
         (PathGrant::FileObject, _) => CredentialOperation::WriteVersions,
         (PathGrant::Securable, op) => op,
     };
@@ -220,9 +226,11 @@ pub async fn path_credentials(
 fn refuse_path_operation(op: &uc_openapi::catalog::CredentialOperation) -> Result<(), UcError> {
     use uc_openapi::catalog::CredentialOperation as Op;
     match op {
-        Op::PathRead | Op::PathReadWrite | Op::PathCreateTable => Err(UcError::invalid_argument(
-            "PATH_READ, PATH_READ_WRITE and PATH_CREATE_TABLE are only for temporary-path-credentials",
-        )),
+        Op::PathRead | Op::PathReadWrite | Op::PathCreateTable | Op::PathManageVersions => {
+            Err(UcError::invalid_argument(
+                "PATH_READ, PATH_READ_WRITE, PATH_CREATE_TABLE and PATH_MANAGE_VERSIONS are only for temporary-path-credentials",
+            ))
+        }
         _ => Ok(()),
     }
 }
@@ -243,6 +251,7 @@ fn to_internal_op(op: &uc_openapi::catalog::CredentialOperation) -> CredentialOp
         | Op::ReadWriteModelVersion
         | Op::PathReadWrite
         | Op::PathCreateTable => CredentialOperation::ReadWrite,
+        Op::PathManageVersions => CredentialOperation::ManageVersions,
     }
 }
 

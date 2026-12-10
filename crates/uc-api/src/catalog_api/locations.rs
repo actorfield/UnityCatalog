@@ -142,6 +142,8 @@ pub enum PathAccess {
     Read,
     Write,
     CreateTable,
+    /// Delete versions of one object: OWNER of the securable holding it.
+    ManageVersions,
 }
 
 /// How [`authorize_path`] authorized a path, which decides what is vended.
@@ -201,6 +203,11 @@ impl std::fmt::Display for Need {
 /// `PathAccess::CreateTable` is for a table that doesn't exist yet: the path
 /// must not overlap any securable, and the caller needs CREATE_EXTERNAL_TABLE
 /// on the external location covering it, as upstream.
+///
+/// `PathAccess::ManageVersions` is for one object key strictly inside a
+/// table, volume, model or function, and needs OWNER on it (direct, or from
+/// its schema, catalog or metastore). Its write privileges, MANAGE and file
+/// object grants don't count, and a path no securable holds is refused.
 pub async fn authorize_path(
     state: &AppState,
     user_id: Uuid,
@@ -215,6 +222,18 @@ pub async fn authorize_path(
                 o.kind, o.url
             )));
         }
+    }
+    let manage = access == PathAccess::ManageVersions;
+    if manage && (url.ends_with('/') || owners.is_empty()) {
+        return Err(if url.ends_with('/') {
+            UcError::invalid_argument(format!(
+                "PATH_MANAGE_VERSIONS is for one object key, not a prefix: '{url}'"
+            ))
+        } else {
+            UcError::permission_denied(format!(
+                "PATH_MANAGE_VERSIONS needs a table, volume, model or function holding '{url}'"
+            ))
+        });
     }
     let write = access != PathAccess::Read;
     let is_area = |o: &location::Owner| matches!(o.kind, "catalog" | "schema");
@@ -235,6 +254,9 @@ pub async fn authorize_path(
         .filter(|o| !is_area(o))
         .max_by_key(|o| o.url.trim_end_matches('/').len());
     if let Some(o) = holder {
+        if manage {
+            return manage_versions(state, user_id, url, o).await;
+        }
         let need = match (o.kind, write) {
             ("table", false) => Need::Any(&[Privilege::Select]),
             ("table", true) => Need::Any(&[Privilege::Modify]),
@@ -291,6 +313,11 @@ pub async fn authorize_path(
         PathAccess::Read => Privilege::ReadFiles,
         PathAccess::Write => Privilege::WriteFiles,
         PathAccess::CreateTable => Privilege::CreateExternalTable,
+        PathAccess::ManageVersions => {
+            return Err(UcError::permission_denied(format!(
+                "PATH_MANAGE_VERSIONS needs a table, volume, model or function holding '{url}'"
+            )))
+        }
     };
     if state
         .authorizer
@@ -303,6 +330,45 @@ pub async fn authorize_path(
             "{} on external location '{}' is required for path '{url}'",
             privilege.as_casbin_str(),
             loc.name
+        )))
+    }
+}
+
+/// [`PathAccess::ManageVersions`] on `url`, held by `holder`: OWNER on the
+/// holder, for a key strictly below its location. The holder's own location
+/// is refused because listing its versions by prefix would also list the
+/// keys of neighbours that start with the same name (`v` lists `v2/...`).
+async fn manage_versions(
+    state: &AppState,
+    user_id: Uuid,
+    url: &str,
+    holder: &location::Owner,
+) -> Result<PathGrant, UcError> {
+    if !matches!(
+        holder.kind,
+        "table" | "volume" | "registered model" | "function"
+    ) {
+        return Err(UcError::permission_denied(format!(
+            "path '{url}' is in the location of a {}; its versions aren't managed by path",
+            holder.kind
+        )));
+    }
+    if location::relative_to(url, &holder.url).is_none() {
+        return Err(UcError::permission_denied(format!(
+            "PATH_MANAGE_VERSIONS is for a key inside the {} at '{}', not its location",
+            holder.kind, holder.url
+        )));
+    }
+    if state
+        .authorizer
+        .authorize(user_id, holder.id, Privilege::Owner)
+        .await?
+    {
+        Ok(PathGrant::Securable)
+    } else {
+        Err(UcError::permission_denied(format!(
+            "OWNER of the {} at '{}' is required to manage versions at '{url}'",
+            holder.kind, holder.url
         )))
     }
 }
