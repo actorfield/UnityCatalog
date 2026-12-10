@@ -151,23 +151,28 @@ pub struct OwnerTransfer {
     target: Option<Uuid>,
 }
 
-/// Who may give an object to someone other than themselves.
+/// Who, among those allowed to change the owner, may give an object to
+/// someone other than themselves.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TransferTo {
-    /// Anyone who passed the object's update check (OWNER or MANAGE), as
-    /// upstream for volumes.
+    /// Any owner, as upstream for volumes.
     Anyone,
-    /// Only a metastore admin, as upstream for functions; others may only
-    /// take ownership themselves.
+    /// Only a metastore admin, as upstream for functions; an owner whose
+    /// ownership is inherited may only take direct ownership.
     SelfUnlessAdmin,
 }
 
 /// Check an ownership transfer named in an update request. Returns `None` when
-/// the request names no new owner. The caller has already passed the object's
-/// update check (OWNER or MANAGE).
+/// the request names no new owner.
+///
+/// Changing the owner needs OWNER on `resource` (direct or inherited) or a
+/// metastore admin. MANAGE is not enough, whoever the new owner is: as
+/// `PATCH /permissions` refuses a manager OWNER grants, a manager may neither
+/// make themselves owner nor take the object from its owner.
 pub async fn check_owner_transfer(
     state: &AppState,
     claims: &UcClaims,
+    resource: Uuid,
     new_owner: Option<&str>,
     rule: TransferTo,
 ) -> Result<Option<OwnerTransfer>, UcError> {
@@ -183,19 +188,28 @@ pub async fn check_owner_transfer(
             target: None,
         }));
     }
+    let caller = get_user(state, claims).await?;
+    let is_admin = state
+        .authorizer
+        .authorize(caller.id, state.metastore_id, Privilege::Owner)
+        .await?;
+    if !is_admin
+        && !state
+            .authorizer
+            .authorize(caller.id, resource, Privilege::Owner)
+            .await?
+    {
+        return Err(UcError::permission_denied(
+            "OWNER privilege required to change the owner",
+        ));
+    }
+    // Only after the check, so a caller who may not transfer can't learn
+    // which users exist.
     let target = resolve_principal(state, new_owner).await?;
-    if rule == TransferTo::SelfUnlessAdmin {
-        let caller = get_user(state, claims).await?;
-        if target.id != caller.id
-            && !state
-                .authorizer
-                .authorize(caller.id, state.metastore_id, Privilege::Owner)
-                .await?
-        {
-            return Err(UcError::permission_denied(
-                "Only a metastore admin can transfer ownership to another user.",
-            ));
-        }
+    if rule == TransferTo::SelfUnlessAdmin && target.id != caller.id && !is_admin {
+        return Err(UcError::permission_denied(
+            "Only a metastore admin can transfer ownership to another user.",
+        ));
     }
     Ok(Some(OwnerTransfer {
         name: new_owner.to_string(),

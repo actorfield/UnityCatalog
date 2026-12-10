@@ -182,8 +182,14 @@ pub async fn update(
         )
         .await?;
     }
-    let transfer =
-        check_owner_transfer(&state, &claims, req.owner.as_deref(), TransferTo::Anyone).await?;
+    let transfer = check_owner_transfer(
+        &state,
+        &claims,
+        existing.id,
+        req.owner.as_deref(),
+        TransferTo::Anyone,
+    )
+    .await?;
     let row = volume::update(
         &state.pool,
         existing.id,

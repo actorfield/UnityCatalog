@@ -420,7 +420,21 @@ async fn function_owner_transfer_moves_the_owner_grant() {
     assert_eq!(s, StatusCode::FORBIDDEN);
     assert_eq!(direct_owners(&app, id).await, vec![admin]);
 
-    // ... but may take it, which replaces the previous direct OWNER grant.
+    // ... nor take it: MANAGE doesn't include changing the owner.
+    let (s, _) = app
+        .call(
+            "mgr",
+            "PATCH",
+            &format!("{UC}/functions/{F}"),
+            Some(json!({"owner": "mgr"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(direct_owners(&app, id).await, vec![admin]);
+
+    // An owner through the schema may take it, which replaces the previous
+    // direct OWNER grant, but may not give it to someone else.
+    admin_grant(&app, "schema", "c.s", "mgr", "OWNER").await;
     let b = ok(
         &app,
         "mgr",
@@ -431,6 +445,15 @@ async fn function_owner_transfer_moves_the_owner_grant() {
     .await;
     assert_eq!(b["owner"], "mgr");
     assert_eq!(direct_owners(&app, id).await, vec![mgr]);
+    let (s, _) = app
+        .call(
+            "mgr",
+            "PATCH",
+            &format!("{UC}/functions/{F}"),
+            Some(json!({"owner": "bob"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
 
     // A metastore admin may give it to anyone.
     let b = ok(
@@ -479,4 +502,51 @@ async fn volume_owner_transfer_moves_the_owner_grant() {
     .await;
     assert_eq!(b["owner"], "bob");
     assert_eq!(direct_owners(&app, id).await, vec![bob]);
+}
+
+#[tokio::test]
+async fn manage_may_not_change_a_volumes_owner() {
+    let app = setup().await;
+    let v = ok(&app, ADMIN, "GET", &format!("{UC}/volumes/{V}"), None).await;
+    let id = id_of(&v, "volumes");
+    let admin = app.user_id(ADMIN).await;
+    admin_grant(&app, "volume", V, "mgr", "MANAGE").await;
+    for new_owner in ["mgr", "bob"] {
+        let (s, b) = app
+            .call(
+                "mgr",
+                "PATCH",
+                &format!("{UC}/volumes/{V}"),
+                Some(json!({"owner": new_owner, "comment": "x"})),
+            )
+            .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "to {new_owner}: {b}");
+        assert_eq!(b["error_code"], "PERMISSION_DENIED", "{b}");
+    }
+    let b = ok(&app, ADMIN, "GET", &format!("{UC}/volumes/{V}"), None).await;
+    assert_eq!(b["owner"], ADMIN);
+    assert!(b["comment"].is_null(), "a refused transfer changes nothing");
+    assert_eq!(direct_owners(&app, id).await, vec![admin]);
+
+    // MANAGE still updates everything else.
+    ok(
+        &app,
+        "mgr",
+        "PATCH",
+        &format!("{UC}/volumes/{V}"),
+        Some(json!({"comment": "x"})),
+    )
+    .await;
+
+    // An owner who isn't a metastore admin may give a volume to anyone.
+    admin_grant(&app, "volume", V, "bob", "OWNER").await;
+    let b = ok(
+        &app,
+        "bob",
+        "PATCH",
+        &format!("{UC}/volumes/{V}"),
+        Some(json!({"owner": "mgr"})),
+    )
+    .await;
+    assert_eq!(b["owner"], "mgr");
 }

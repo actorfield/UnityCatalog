@@ -180,8 +180,9 @@ pub async fn get(
 }
 
 /// Update a function's comment, owner or properties. Needs OWNER or MANAGE on
-/// the function (directly or from its schema or catalog); giving it to someone
-/// other than yourself also needs a metastore admin, as upstream.
+/// the function (directly or from its schema or catalog). Changing the owner
+/// needs OWNER; giving it to someone other than yourself needs a metastore
+/// admin, as upstream.
 pub async fn update(
     State(state): State<AppState>,
     Extension(claims): Extension<Arc<UcClaims>>,
@@ -204,6 +205,7 @@ pub async fn update(
     let transfer = check_owner_transfer(
         &state,
         &claims,
+        existing.id,
         req.owner.as_deref(),
         TransferTo::SelfUnlessAdmin,
     )
