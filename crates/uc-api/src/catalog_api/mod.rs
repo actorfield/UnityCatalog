@@ -151,6 +151,10 @@ pub fn router(state: AppState) -> Router {
             post(temp_credentials::model_version_credentials),
         )
         .route(
+            "/api/2.1/unity-catalog/temporary-function-credentials",
+            post(temp_credentials::function_credentials),
+        )
+        .route(
             "/api/2.1/unity-catalog/temporary-path-credentials",
             post(temp_credentials::path_credentials),
         )

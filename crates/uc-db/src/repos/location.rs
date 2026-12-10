@@ -68,8 +68,8 @@ pub fn overlaps(a: &str, b: &str) -> bool {
 /// A securable that already owns a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Owner {
-    /// "table", "volume", "registered model", "staging table", or the managed
-    /// storage of a "catalog" or "schema".
+    /// "table", "volume", "registered model", "function", "staging table", or
+    /// the managed storage of a "catalog" or "schema".
     pub kind: &'static str,
     pub id: Uuid,
     pub url: String,
@@ -82,14 +82,15 @@ pub fn managed_area(storage_root: &str) -> String {
 }
 
 /// Every securable whose path overlaps `url`: tables, volumes, registered
-/// models, staging tables not yet committed (a committed one is its table), and
-/// the managed area of every catalog and schema storage root, which future
-/// managed securables will occupy.
+/// models, functions, staging tables not yet committed (a committed one is its
+/// table), and the managed area of every catalog and schema storage root,
+/// which future managed securables will occupy.
 pub fn overlapping_in(snap: &Snapshot, url: &str) -> Vec<Owner> {
     [
         EntityKind::Table,
         EntityKind::Volume,
         EntityKind::RegisteredModel,
+        EntityKind::Function,
         EntityKind::StagingTable,
         EntityKind::Catalog,
         EntityKind::Schema,
@@ -101,6 +102,7 @@ pub fn overlapping_in(snap: &Snapshot, url: &str) -> Vec<Owner> {
             Row::Table(r) => ("table", r.id, r.url.clone()?),
             Row::Volume(r) => ("volume", r.id, r.storage_location.clone()?),
             Row::RegisteredModel(r) => ("registered model", r.id, r.url.clone()?),
+            Row::Function(r) => ("function", r.id, r.storage_location.clone()?),
             Row::StagingTable(r) if !r.stage_committed => {
                 ("staging table", r.id, r.staging_location.clone())
             }

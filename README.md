@@ -96,7 +96,7 @@ Requires the server to be running and seeded first.
 | Schemas | list, create, get, update, delete |
 | Tables | list, create, get, delete |
 | Volumes | list, create, get, update, delete |
-| Functions | list, create, get, delete |
+| Functions | list, create, get, update, delete |
 | Registered Models | list, create, get, update, delete |
 | Model Versions | list, create, get, update, finalize, delete |
 | Credentials | list, create, get, update, delete |
@@ -104,8 +104,8 @@ Requires the server to be running and seeded first.
 | Permissions | get, update |
 | Metastore | summary |
 | Staging Tables | create |
-| Delta Commits | get, commit (managed Delta tables, as the spec: unbackfilled commits, backfill) |
-| Temp Credentials | table, volume, model-version, path |
+| Delta Commits | list, commit |
+| Temp Credentials | table, volume, model-version, function, path |
 
 ### Delta REST API — not served
 
@@ -147,6 +147,38 @@ consistent, bounded by `--refresh-interval-secs`.
 
 See [docs/log-structured-metadata.md](docs/log-structured-metadata.md) for the
 design and its limits.
+
+## Functions
+
+A function is stored and governed like a table or volume.
+
+- **Storage.** A function gets a managed `storage_location`,
+  `<storage root>/schemas/<schema_id>/functions/<function_id>`, from its
+  schema's storage root, else its catalog's. A caller can't choose it. With
+  no storage root, the function has none.
+- **Credentials.** `POST /temporary-function-credentials` with `function_id`
+  and `operation` vends for that location only. `READ` needs `EXECUTE` or
+  `MANAGE`; `READ_WRITE` needs `OWNER` or `MANAGE`. Path credentials inside
+  the location follow the same rules.
+- **Delete** removes the function, its grants and its link under the schema,
+  as for tables, volumes and models. The server deletes no stored files: a
+  client that wants the content gone deletes it first with `READ_WRITE`
+  credentials.
+
+**Who runs a function.** The server stores and authorizes functions; it
+never executes one. An executor:
+
+1. runs as the caller, with the caller's token;
+2. reads the definition with `GET /functions/{full_name}`, which needs
+   `EXECUTE` and is refused with 403 otherwise;
+3. reads any stored content with `READ` function credentials, which need
+   `EXECUTE` too;
+4. runs the function in its own process, under its own sandbox, time and
+   memory limits.
+
+A function names its runtime in `external_language`. `--function-runtimes`
+limits the names accepted besides `SQL`; unset, any name is accepted, as
+upstream.
 
 ## Observability
 
@@ -204,6 +236,9 @@ itself.
                           seconds (default 0, off). Only useful with more than
                           one replica on the same log.
 --no-auth                 Disable JWT/RBAC enforcement
+--function-runtimes       Runtimes a function may name as external_language,
+                          besides SQL (comma-separated; env
+                          UC_FUNCTION_RUNTIMES). Unset: any.
 ```
 
 ## Development
