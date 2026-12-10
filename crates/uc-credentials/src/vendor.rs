@@ -277,16 +277,19 @@ impl AwsCredentialVendor {
 /// Pure mapping, no AWS calls — kept separate so it's cheaply unit-testable.
 fn is_write_operation(op: &crate::context::CredentialOperation) -> bool {
     use crate::context::CredentialOperation as Op;
-    matches!(op, Op::ReadWrite | Op::WriteVersions)
+    matches!(op, Op::ReadWrite | Op::WriteVersions | Op::ManageVersions)
 }
 
 /// The object actions a session policy allows for `op`.
 fn object_actions(op: &crate::context::CredentialOperation) -> &'static [&'static str] {
     use crate::context::CredentialOperation as Op;
     match op {
-        Op::Read => &["s3:GetObject"],
+        // Older versions reveal nothing the current one doesn't to the same
+        // principal; Delta never asks for them.
+        Op::Read => &["s3:GetObject", "s3:GetObjectVersion"],
         Op::ReadWrite => &[
             "s3:GetObject",
+            "s3:GetObjectVersion",
             "s3:PutObject",
             "s3:DeleteObject",
             "s3:AbortMultipartUpload",
@@ -301,6 +304,15 @@ fn object_actions(op: &crate::context::CredentialOperation) -> &'static [&'stati
             "s3:AbortMultipartUpload",
             "s3:ListMultipartUploadParts",
         ],
+        Op::ManageVersions => &[
+            "s3:GetObject",
+            "s3:GetObjectVersion",
+            "s3:PutObject",
+            "s3:DeleteObject",
+            "s3:DeleteObjectVersion",
+            "s3:AbortMultipartUpload",
+            "s3:ListMultipartUploadParts",
+        ],
     }
 }
 
@@ -312,6 +324,12 @@ fn object_actions(op: &crate::context::CredentialOperation) -> &'static [&'stati
 /// key and nothing else: not the keys below it, and no `ListBucket`, whose
 /// prefix condition would also list sibling names that start with the key.
 ///
+/// `ManageVersions` is the one key as well, plus `ListBucketVersions` with
+/// the key as the exact `s3:prefix`. That listing can name siblings that
+/// start with the key (`doc` lists `doc.bak`); the server only vends it for
+/// a key strictly inside a securable the caller owns, so every such sibling
+/// is that securable's data too.
+///
 /// Exactly the location the caller was authorized for, nothing wider: a
 /// broader scope would reach other securables' data under the same prefix.
 /// The role's own policy still bounds everything; a session policy can only
@@ -322,7 +340,10 @@ fn session_policy(
     op: &crate::context::CredentialOperation,
 ) -> Option<String> {
     use crate::context::CredentialOperation as Op;
-    let one_key = matches!(op, Op::ReadVersions | Op::WriteVersions);
+    let one_key = matches!(
+        op,
+        Op::ReadVersions | Op::WriteVersions | Op::ManageVersions
+    );
     // `*` and `?` are wildcards in a policy's resources and `StringLike`, and
     // `$` starts a variable. A location carrying one would widen the scope, so
     // refuse it outright (locations are validated against these when set; this
@@ -354,6 +375,14 @@ fn session_policy(
                 "Action": actions,
                 "Resource": resources,
             }));
+            if *op == Op::ManageVersions {
+                statements.push(serde_json::json!({
+                    "Effect": "Allow",
+                    "Action": ["s3:ListBucketVersions"],
+                    "Resource": format!("arn:aws:s3:::{bucket}"),
+                    "Condition": { "StringEquals": { "s3:prefix": prefix } },
+                }));
+            }
             continue;
         }
         resources.push(format!("arn:aws:s3:::{bucket}/{prefix}/*"));
@@ -544,6 +573,69 @@ mod tests {
     }
 
     #[test]
+    fn read_write_reads_versions_but_never_deletes_one() {
+        let p = policy(&["s3://bkt/org/t"], true);
+        assert_eq!(
+            p["Statement"][0]["Action"],
+            serde_json::json!([
+                "s3:GetObject",
+                "s3:GetObjectVersion",
+                "s3:PutObject",
+                "s3:DeleteObject",
+                "s3:AbortMultipartUpload",
+                "s3:ListMultipartUploadParts"
+            ])
+        );
+        let text = p.to_string();
+        assert!(!text.contains("DeleteObjectVersion"), "{text}");
+        assert!(!text.contains("ListBucketVersions"), "{text}");
+    }
+
+    #[test]
+    fn managing_versions_covers_one_key_its_versions_and_their_listing() {
+        let p = policy_for(&["s3://bkt/v/doc"], &CredentialOperation::ManageVersions);
+        assert_eq!(
+            p["Statement"],
+            serde_json::json!([
+                {
+                    "Effect": "Allow",
+                    "Action": ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject",
+                               "s3:DeleteObject", "s3:DeleteObjectVersion",
+                               "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"],
+                    "Resource": ["arn:aws:s3:::bkt/v/doc"],
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": ["s3:ListBucketVersions"],
+                    "Resource": "arn:aws:s3:::bkt",
+                    "Condition": { "StringEquals": { "s3:prefix": "v/doc" } },
+                },
+            ])
+        );
+        let text = p.to_string();
+        assert!(!text.contains("v/doc/*"), "no keys below it: {text}");
+        assert!(
+            !text.contains("\"s3:ListBucket\""),
+            "no plain listing: {text}"
+        );
+        assert!(is_write_operation(&CredentialOperation::ManageVersions));
+    }
+
+    #[test]
+    fn only_managing_versions_deletes_a_version() {
+        use CredentialOperation as Op;
+        for op in [Op::Read, Op::ReadWrite, Op::ReadVersions, Op::WriteVersions] {
+            let text = policy_for(&["s3://bkt/v/doc"], &op).to_string();
+            assert!(!text.contains("DeleteObjectVersion"), "{op:?}: {text}");
+            assert!(!text.contains("ListBucketVersions"), "{op:?}: {text}");
+            assert!(
+                text.contains("s3:GetObjectVersion"),
+                "{op:?} reads versions: {text}"
+            );
+        }
+    }
+
+    #[test]
     fn a_read_is_scoped_to_exactly_the_location_and_reads_only() {
         let p = policy(&["s3://bkt/org/schemas/s1/tables/t1"], false);
         let st = p["Statement"].as_array().unwrap();
@@ -554,7 +646,10 @@ mod tests {
                 "arn:aws:s3:::bkt/org/schemas/s1/tables/t1/*"
             ])
         );
-        assert_eq!(st[0]["Action"], serde_json::json!(["s3:GetObject"]));
+        assert_eq!(
+            st[0]["Action"],
+            serde_json::json!(["s3:GetObject", "s3:GetObjectVersion"])
+        );
         assert_eq!(st[1]["Resource"], "arn:aws:s3:::bkt");
         assert_eq!(
             st[1]["Condition"]["StringLike"]["s3:prefix"],

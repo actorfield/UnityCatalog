@@ -182,6 +182,26 @@ on its own, register it as a **file object**:
   its schema or catalog, removes its objects too. Stored bytes are never
   touched.
 
+## Object versions (versioned buckets)
+
+- **Reading.** Every read set, `READ` and `READ_WRITE` included, has
+  `GetObjectVersion`: a holder can read an older version by `versionId`.
+- **Removing history** is a separate path operation, `PATH_MANAGE_VERSIONS`
+  on `POST /temporary-path-credentials`. It needs `OWNER` of the table,
+  volume, model or function holding the path: direct, or from its schema,
+  catalog or the metastore. Write privileges, `MANAGE`, `ALL_PRIVILEGES` and
+  file object grants aren't enough. The path must be one object key strictly
+  inside that securable: not its location, not a prefix (`<key>/`), and not a
+  path no securable holds.
+- **What it vends,** for exactly that key: `GetObject`, `GetObjectVersion`,
+  `PutObject`, `DeleteObject`, `DeleteObjectVersion` and multipart uploads,
+  plus `ListBucketVersions` with the key as the exact `s3:prefix`. That
+  listing can name other keys that start with the same name, all inside the
+  same securable.
+- **Only when asked for.** `READ_WRITE` never includes
+  `DeleteObjectVersion`, so Delta and volume writers can't remove history.
+  Other credential endpoints refuse `PATH_MANAGE_VERSIONS`.
+
 ## Functions
 
 A function is stored and governed like a table or volume.
