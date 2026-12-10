@@ -250,11 +250,13 @@ pub async fn patch_group(
     if let Some(name) = rename_to {
         g = group::rename(&state.pool, g.id, name.trim()).await?;
     }
-    for m in add {
-        state.authorizer.add_member(g.id, m).await?;
-    }
+    // Removals first, as in `update_group`: a swap that fails part-way
+    // leaves fewer members, never both.
     for m in remove {
         state.authorizer.remove_member(g.id, m).await?;
+    }
+    for m in add {
+        state.authorizer.add_member(g.id, m).await?;
     }
     Ok(Json(resource(&state, &g).await?))
 }
@@ -266,9 +268,11 @@ pub async fn delete_group(
 ) -> Result<StatusCode, UcError> {
     let caller = caller(&state, &claims).await?;
     let g = managed(&state, &caller, &id).await?;
-    group::delete(&state.pool, g.id).await?;
-    // Its memberships and every grant to it.
+    // Its memberships and every grant to it, before the row: if the row
+    // isn't deleted, what's left is a group that grants nothing and can be
+    // deleted again.
     state.authorizer.remove_group(g.id).await?;
+    group::delete(&state.pool, g.id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -1,6 +1,6 @@
 use crate::{
     catalog_api::helpers::{
-        get_user, principal_by_id, resolve_grantee, resolve_principal, Grantee,
+        get_user, listed_name, principal_by_id, resolve_grantee, resolve_principal, Grantee,
     },
     state::AppState,
 };
@@ -35,7 +35,7 @@ async fn grants_to_assignments(
     let mut result = Vec::with_capacity(grants.len());
     for (principal_id, privs) in grants {
         let name = match principal_by_id(state, principal_id).await? {
-            Some(p) => p.name(),
+            Some(p) => listed_name(state, &p).await?,
             None => principal_id.to_string(),
         };
         result.push(assignment(name, &privs));

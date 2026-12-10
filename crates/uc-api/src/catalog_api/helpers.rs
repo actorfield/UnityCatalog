@@ -143,12 +143,19 @@ pub async fn resolve_user(
     state: &AppState,
     name: &str,
 ) -> Result<uc_db::models::user::UserRow, UcError> {
-    if let Some(row) = user::get_by_email(&state.pool, name).await? {
-        return Ok(row);
-    }
-    user::get_by_external_id(&state.pool, name)
+    find_user(state, name)
         .await?
         .ok_or_else(|| UcError::not_found("User", name))
+}
+
+async fn find_user(
+    state: &AppState,
+    name: &str,
+) -> Result<Option<uc_db::models::user::UserRow>, UcError> {
+    if let Some(row) = user::get_by_email(&state.pool, name).await? {
+        return Ok(Some(row));
+    }
+    user::get_by_external_id(&state.pool, name).await
 }
 
 /// Who a grant names: a user, or a group whose members it authorizes.
@@ -175,23 +182,44 @@ impl Principal {
     }
 }
 
-/// Resolve a principal named in a request: a user by [`resolve_user`], else
-/// a group by name. Users win, as a group can't take a user's name but a
-/// user may log in with a group's. The one lookup `PATCH /permissions` and
+/// Resolve a principal named in a request: a user by [`resolve_user`], or a
+/// group by name. The one lookup `PATCH /permissions` and
 /// `GET /permissions?principal=` share.
+///
+/// A group can't take a user's name, but a user may sign in with a group's.
+/// Such a name is refused rather than given to either, so a change meant for
+/// the group never lands on the user; renaming the group settles it.
 pub async fn resolve_principal(state: &AppState, name: &str) -> Result<Principal, UcError> {
-    match resolve_user(state, name).await {
-        Ok(u) => Ok(Principal::User(u)),
-        Err(e) if e.code == uc_errors::ErrorCode::NotFound => group::get_by_name(&state.pool, name)
-            .await?
-            .map(Principal::Group)
-            .ok_or_else(|| UcError::not_found("Principal", name)),
-        Err(e) => Err(e),
+    let user = find_user(state, name).await?;
+    let group = group::get_by_name(&state.pool, name).await?;
+    match (user, group) {
+        (Some(_), Some(_)) => Err(UcError::new(
+            uc_errors::ErrorCode::FailedPrecondition,
+            format!(
+                "'{name}' names both a user and a group; rename the group to grant to it, \
+                 or to the user"
+            ),
+        )),
+        (Some(u), None) => Ok(Principal::User(u)),
+        (None, Some(g)) => Ok(Principal::Group(g)),
+        (None, None) => Err(UcError::not_found("Principal", name)),
     }
 }
 
-/// A grant's principal by id, as responses name it; `None` when neither a
-/// user nor a group has the id.
+/// How a grant listing names `p`: [`Principal::name`], except that a group
+/// a user shares a name with is `<name> (group)`, so the two are told apart
+/// until the group is renamed.
+pub async fn listed_name(state: &AppState, p: &Principal) -> Result<String, UcError> {
+    if let Principal::Group(g) = p {
+        if find_user(state, &g.name).await?.is_some() {
+            return Ok(format!("{} (group)", g.name));
+        }
+    }
+    Ok(p.name())
+}
+
+/// A grant's principal by id; `None` when neither a user nor a group has
+/// the id.
 pub async fn principal_by_id(state: &AppState, id: Uuid) -> Result<Option<Principal>, UcError> {
     match user::get_by_id(&state.pool, id).await {
         Ok(u) => return Ok(Some(Principal::User(u))),

@@ -145,14 +145,21 @@ delete).
 - **Who may do what:**
   - A metastore admin creates groups and becomes the owner.
   - The owner or an admin changes a group's name and members, or deletes it.
+    Ownership stays if the owner later stops being an admin; an admin can
+    still change or delete the group.
   - Members can see their group; others get 403.
 - **Names:** a group's name is unique, and is never a user's email or
   `external_id`.
   - Requests name a group by its name: `PATCH /permissions`,
     `GET /permissions?principal=`.
   - Responses list a group's grants under its name.
-  - If a user later logs in with a group's name, the user wins.
-- **Owners are users:** an object's `owner` can't be a group.
+  - A user can still sign in with a group's name. While both have it, a
+    request naming it is refused with 400, and listings show the group as
+    `<name> (group)`. Rename the group to grant to or revoke from either.
+- **Owners are users:** an object's `owner` field can't be a group. A group
+  can still be granted `OWNER` through `PATCH /permissions`, so a team can
+  hold an object's owner rights; transferring the owner replaces direct
+  `OWNER` grants, the group's included.
 - **Deleting:**
   - Deleting a group removes its grants and memberships.
   - Deleting a user removes their memberships.

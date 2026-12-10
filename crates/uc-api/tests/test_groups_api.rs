@@ -130,27 +130,37 @@ async fn a_grant_to_the_group_reaches_members_and_stops_on_removal() {
     );
 }
 
-#[tokio::test]
-async fn the_permissions_api_grants_to_a_group_by_name() {
-    let (app, ann, bob, _id) = setup().await;
-    let catalog = ok(
-        &app,
+const PERMS: &str = "/api/2.1/unity-catalog/permissions/catalog/c";
+
+/// Catalog `c`, by id.
+async fn catalog_c(app: &RbacApp) -> Uuid {
+    let c = ok(
+        app,
         ADMIN,
         "POST",
         &format!("{UC}/catalogs"),
         Some(json!({"name": "c"})),
     )
     .await;
-    let catalog: Uuid = catalog["id"].as_str().unwrap().parse().unwrap();
-    let perms = format!("{UC}/permissions/catalog/c");
-    let change = |add: &[&str], remove: &[&str]| json!({"changes": [{"principal": "team", "add": add, "remove": remove}]});
+    c["id"].as_str().unwrap().parse().unwrap()
+}
+
+/// A `PATCH /permissions` body changing one principal's privileges.
+fn change(principal: &str, add: &[&str], remove: &[&str]) -> Option<Value> {
+    Some(json!({"changes": [{"principal": principal, "add": add, "remove": remove}]}))
+}
+
+#[tokio::test]
+async fn the_permissions_api_grants_to_a_group_by_name() {
+    let (app, ann, bob, _id) = setup().await;
+    let catalog = catalog_c(&app).await;
 
     let b = ok(
         &app,
         ADMIN,
         "PATCH",
-        &perms,
-        Some(change(&["USE_CATALOG"], &[])),
+        PERMS,
+        change("team", &["USE_CATALOG"], &[]),
     )
     .await;
     assert!(
@@ -171,7 +181,7 @@ async fn the_permissions_api_grants_to_a_group_by_name() {
         .authorize(bob, catalog, Privilege::UseCatalog)
         .await
         .unwrap());
-    let b = ok(&app, ADMIN, "GET", &format!("{perms}?principal=team"), None).await;
+    let b = ok(&app, ADMIN, "GET", &format!("{PERMS}?principal=team"), None).await;
     assert_eq!(
         b["privilege_assignments"],
         json!([{"principal": "team", "privileges": ["USE_CATALOG"]}])
@@ -181,8 +191,8 @@ async fn the_permissions_api_grants_to_a_group_by_name() {
         &app,
         ADMIN,
         "PATCH",
-        &perms,
-        Some(change(&[], &["USE_CATALOG"])),
+        PERMS,
+        change("team", &[], &["USE_CATALOG"]),
     )
     .await;
     assert!(!app
@@ -200,6 +210,70 @@ async fn the_permissions_api_grants_to_a_group_by_name() {
         )
         .await;
     assert_eq!(s, StatusCode::NOT_FOUND, "only a user owns an object: {b}");
+}
+
+/// A user may sign in with a group's name. A change naming it then goes to
+/// neither, so revoking "the group" can't silently hit the user instead.
+#[tokio::test]
+async fn a_name_shared_by_a_user_and_a_group_is_refused_until_the_group_is_renamed() {
+    let (app, ann, _bob, id) = setup().await;
+    let catalog = catalog_c(&app).await;
+    ok(
+        &app,
+        ADMIN,
+        "PATCH",
+        PERMS,
+        change("team", &["USE_CATALOG"], &[]),
+    )
+    .await;
+    app.user_id("team").await; // signs in with the group's name
+
+    for body in [
+        change("team", &["CREATE_SCHEMA"], &[]),
+        change("team", &[], &["USE_CATALOG"]),
+    ] {
+        let (s, b) = app.call(ADMIN, "PATCH", PERMS, body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    }
+    let (s, b) = app
+        .call(ADMIN, "GET", &format!("{PERMS}?principal=team"), None)
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    let b = ok(&app, ADMIN, "GET", PERMS, None).await;
+    assert!(
+        b["privilege_assignments"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"principal": "team (group)", "privileges": ["USE_CATALOG"]})),
+        "the group is told apart in listings: {b}"
+    );
+    assert!(app
+        .authorizer
+        .authorize(ann, catalog, Privilege::UseCatalog)
+        .await
+        .unwrap());
+
+    let (s, b) = patch(
+        &app,
+        ADMIN,
+        &id,
+        json!([{"op": "replace", "path": "displayName", "value": "team-2"}]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    ok(
+        &app,
+        ADMIN,
+        "PATCH",
+        PERMS,
+        change("team-2", &[], &["USE_CATALOG"]),
+    )
+    .await;
+    assert!(!app
+        .authorizer
+        .authorize(ann, catalog, Privilege::UseCatalog)
+        .await
+        .unwrap());
 }
 
 #[tokio::test]
@@ -304,6 +378,36 @@ async fn deleting_a_group_removes_its_grants_and_deleting_a_user_its_memberships
         .authorize(ann, thing, Privilege::Select)
         .await
         .unwrap());
+    let (s, _) = app
+        .call(ADMIN, "GET", &format!("{GROUPS}/{id}"), None)
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+/// Deleting removes the group's grants and memberships before its row. If
+/// the row's removal then fails, the group grants nothing, and deleting it
+/// again works.
+#[tokio::test]
+async fn a_group_whose_delete_stopped_after_its_grants_grants_nothing_and_deletes_again() {
+    let (app, ann, _bob, id) = setup().await;
+    let group: Uuid = id.parse().unwrap();
+    let thing = Uuid::now_v7();
+    app.authorizer
+        .grant(group, thing, Privilege::Select)
+        .await
+        .unwrap();
+
+    // The first step of a delete, then a stop.
+    app.authorizer.remove_group(group).await.unwrap();
+    assert!(!app
+        .authorizer
+        .authorize(ann, thing, Privilege::Select)
+        .await
+        .unwrap());
+    let g = ok(&app, ADMIN, "GET", &format!("{GROUPS}/{id}"), None).await;
+    assert!(member_ids(&g).is_empty(), "{g}");
+
+    ok(&app, ADMIN, "DELETE", &format!("{GROUPS}/{id}"), None).await;
     let (s, _) = app
         .call(ADMIN, "GET", &format!("{GROUPS}/{id}"), None)
         .await;

@@ -4,7 +4,8 @@
 //! A name is unique among groups, and a new or renamed group may not take a
 //! name that is a user's email or `external_id`: one name resolves to one
 //! principal. A login can't be refused, so if a user later appears with a
-//! group's name, users win when a name is resolved (`resolve_principal`).
+//! group's name, resolving that name is refused until the group is renamed
+//! (`resolve_principal`).
 
 use crate::models::group::GroupRow;
 use crate::models::user::UserRow;
