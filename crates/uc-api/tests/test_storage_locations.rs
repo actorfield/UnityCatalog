@@ -70,6 +70,7 @@ async fn setup() -> RbacApp {
         .grant(member, s.id, Privilege::Owner)
         .await
         .unwrap();
+    rbac.grant_usage(MEMBER, "c", "s").await;
     rbac
 }
 
@@ -392,6 +393,17 @@ async fn another_metastore_admin_needs_the_grant_like_anyone() {
         .grant(operator, rbac.metastore_id, Privilege::Owner)
         .await
         .unwrap();
+    // The upstream model asks even a metastore admin for usage and
+    // CREATE_VOLUME in a schema it doesn't own; the cascade model already
+    // grants both through the metastore.
+    let s = schema::get_by_full_name(&rbac.pool, "c", "s")
+        .await
+        .unwrap();
+    rbac.authorizer
+        .grant(operator, s.id, Privilege::CreateVolume)
+        .await
+        .unwrap();
+    rbac.grant_usage("second-admin", "c", "s").await;
     let create = || create_volume(&rbac, "second-admin", "v", "MANAGED", "s3://bkt/c/s/v");
     let r = create().await;
     assert_denied(&r, "CREATE_EXTERNAL_VOLUME on external location 'root'");
@@ -731,6 +743,7 @@ async fn path_credentials_answer_to_the_securable_at_the_path() {
         .grant(member, t.id, Privilege::Select)
         .await
         .unwrap();
+    rbac.grant_usage(MEMBER, "c", "a").await;
     assert_authorized(&path_creds(&rbac, MEMBER, "s3://bkt/data/t/p", "READ").await);
 }
 
@@ -746,8 +759,19 @@ async fn function_with_reader_and_editor(rbac: &RbacApp) -> String {
     ] {
         let u = rbac.user_id(who).await;
         rbac.authorizer.grant(u, id, p).await.unwrap();
+        rbac.grant_usage(who, "c", "s").await;
     }
     b["storage_location"].as_str().unwrap().to_string()
+}
+
+/// The editor's (MANAGE) access to a function's data. The upstream model
+/// follows upstream's credentials, which MANAGE alone never gets.
+fn editor_access(rbac: &RbacApp) -> (bool, bool) {
+    if rbac.upstream() {
+        (false, false)
+    } else {
+        (true, true)
+    }
 }
 
 #[tokio::test]
@@ -755,9 +779,10 @@ async fn path_credentials_inside_a_function_answer_to_the_functions_privilege() 
     let rbac = setup().await;
     let loc = function_with_reader_and_editor(&rbac).await;
     let inside = format!("{loc}/_delta_log/0.json");
+    let (edit_read, edit_write) = editor_access(&rbac);
     for (sub, read, write) in [
         ("reader", true, false),
-        ("editor", true, true),
+        ("editor", edit_read, edit_write),
         (MEMBER, true, true),
         ("outsider", false, false),
     ] {
@@ -765,6 +790,8 @@ async fn path_credentials_inside_a_function_answer_to_the_functions_privilege() 
             let r = path_creds(&rbac, sub, &inside, op).await;
             if want {
                 assert_authorized(&r);
+            } else if sub == "editor" {
+                assert_denied(&r, "upstream authorization model");
             } else {
                 assert_denied(&r, "on the function at");
             }
@@ -802,7 +829,7 @@ async fn function_credentials_follow_execute_and_manage() {
     };
     for (sub, want) in [
         ("reader", (true, false)),
-        ("editor", (true, true)),
+        ("editor", editor_access(&rbac)),
         (MEMBER, (true, true)),
         ("outsider", (false, false)),
     ] {
@@ -1071,6 +1098,7 @@ async fn grant_on_volume(rbac: &RbacApp, sub: &str, privileges: &[&str]) {
         )
         .await;
     assert_eq!(s, StatusCode::OK, "{b}");
+    rbac.grant_usage(sub, "c", "a").await;
 }
 
 /// Whether `sub` may read and may write `c.a.v`, through volume credentials

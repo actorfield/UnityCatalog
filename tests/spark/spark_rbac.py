@@ -127,8 +127,8 @@ def setup():
     )
     must(ADMIN, "POST", "/catalogs", {"name": CATALOG, "storage_root": f"file://{WAREHOUSE}/{CATALOG}"})
     must(ADMIN, "POST", "/schemas", {"name": SCHEMA, "catalog_name": CATALOG})
-    # USE_* are not enforced yet (#21); granted anyway so the check keeps
-    # passing once they are.
+    # USE_* are what the upstream authorization model asks above the
+    # writer's tables (#21); CI runs this check under both models.
     must(
         ADMIN,
         "PATCH",

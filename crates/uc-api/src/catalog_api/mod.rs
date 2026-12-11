@@ -12,6 +12,7 @@ pub mod schemas;
 pub mod staging_tables;
 pub mod tables;
 pub mod temp_credentials;
+pub mod upstream;
 pub mod volume_files;
 pub mod volumes;
 

@@ -1,3 +1,4 @@
+use crate::catalog_api::upstream::{self, Check, Place};
 use crate::{catalog_api::helpers::*, state::AppState};
 use axum::{
     extract::{Path, Query, State},
@@ -37,6 +38,8 @@ pub async fn create(
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
         require(&state, user.id, schema.id, Privilege::CreateFunction).await?;
+        let check = Check::Create(Place::schema(&schema), &[Privilege::CreateFunction]);
+        upstream::require(&state, user.id, check).await?;
     }
     validate_sql_name(&fi.name)?;
     state.limits.function(&fi)?;
@@ -165,7 +168,7 @@ pub async fn list(
         filter_visible(
             &state,
             principal,
-            rows.iter().map(|r| (r.id, ())).collect(),
+            rows.iter().map(|r| Place::object(&schema, r.id)).collect(),
             Privilege::Execute,
         )
         .await?
@@ -205,7 +208,13 @@ pub async fn get(
     let (cat, sch, func) = split3(&full_name)?;
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let row = function::get_by_schema_and_name(&state.pool, schema.id, func).await?;
-    require_view(&state, &claims, row.id, Privilege::Execute).await?;
+    require_view(
+        &state,
+        &claims,
+        Place::object(&schema, row.id),
+        Privilege::Execute,
+    )
+    .await?;
     function_info(&state, row, cat, sch).await
 }
 
@@ -231,6 +240,15 @@ pub async fn update(
             &[Privilege::Owner, Privilege::Manage],
         )
         .await?;
+        // As upstream: a metastore admin, or UPDATE_FUNCTION.
+        let admin = state
+            .authorizer
+            .authorize(user.id, state.metastore_id, Privilege::Owner)
+            .await?;
+        if !admin {
+            let place = Place::object(&schema, existing.id);
+            upstream::require(&state, user.id, Check::Manage(place)).await?;
+        }
     }
     let transfer = check_owner_transfer(
         &state,
@@ -277,6 +295,8 @@ pub async fn delete(
             &[Privilege::Owner, Privilege::Manage],
         )
         .await?;
+        let place = Place::object(&schema, existing.id);
+        upstream::require(&state, user.id, Check::Manage(place)).await?;
     }
     property::delete_for_entity(&state.pool, existing.id, "function").await?;
     function::delete(&state.pool, existing.id).await?;

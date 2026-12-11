@@ -12,6 +12,7 @@ use uc_types::Privilege;
 use uuid::Uuid;
 
 use crate::catalog_api::locations::{authorize_location, claim, LocationUse};
+use crate::catalog_api::upstream::{self, Check, Place, UpdateRequest};
 use crate::{
     catalog_api::helpers::{
         auth_principal, check_owner_transfer, get_user, name_principals, named,
@@ -115,8 +116,11 @@ pub async fn create(
     Ok(Json(named(&state, to_catalog_info(row, props)).await?))
 }
 
+/// Every catalog, under the cascade model; under the upstream model, those the
+/// caller may get.
 pub async fn list(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Query(params): Query<ListParams>,
 ) -> Result<Json<ListCatalogsResponse>, UcError> {
     // A non-positive max_results means "unspecified", not "an empty page". It
@@ -126,7 +130,19 @@ pub async fn list(
         .filter(|n| *n > 0)
         .unwrap_or(50)
         .min(1000);
-    let (rows, next_token) = catalog::list(&state.pool, params.page_token.as_deref(), max).await?;
+    let (mut rows, next_token) =
+        catalog::list(&state.pool, params.page_token.as_deref(), max).await?;
+    if upstream::enforced(&state) {
+        let user = get_user(&state, &claims).await?;
+        let mut visible = Vec::with_capacity(rows.len());
+        for r in rows {
+            let check = Check::Read(Place::Catalog(r.id), &Privilege::UseCatalog);
+            if upstream::allows(&state, user.id, check).await? {
+                visible.push(r);
+            }
+        }
+        rows = visible;
+    }
 
     // Properties are loaded per catalog on get, not for a list.
     let mut catalogs: Vec<_> = rows.into_iter().map(|r| to_catalog_info(r, None)).collect();
@@ -140,11 +156,19 @@ pub async fn list(
     }))
 }
 
+/// Open to every caller under the cascade model; under the upstream model,
+/// GET_CATALOG.
 pub async fn get(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path(name): Path<String>,
 ) -> Result<Json<CatalogInfo>, UcError> {
     let row = catalog::get_by_name(&state.pool, &name).await?;
+    if upstream::enforced(&state) {
+        let user = get_user(&state, &claims).await?;
+        let check = Check::Read(Place::Catalog(row.id), &Privilege::UseCatalog);
+        upstream::require(&state, user.id, check).await?;
+    }
     let props = property::get_for_entity(&state.pool, row.id, "catalog")
         .await
         .ok();
@@ -160,18 +184,17 @@ pub async fn update(
 ) -> Result<Json<CatalogInfo>, UcError> {
     let existing = catalog::get_by_name(&state.pool, &name).await?;
 
-    // Auth: OWNER on this catalog
+    // Auth: OWNER on this catalog, or the metastore
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
-        let allowed = state
-            .authorizer
-            .authorize(user.id, existing.id, Privilege::Owner)
-            .await?;
+        let allowed = state.authorizer.owns(user.id, existing.id).await?;
         if !allowed {
             return Err(UcError::permission_denied(
                 "OWNER privilege required on catalog",
             ));
         }
+        let place = Place::Catalog(existing.id);
+        upstream::require_update(&state, user.id, place, req.update(), &[]).await?;
     }
 
     let now = chrono::Utc::now().timestamp_millis();
@@ -225,12 +248,12 @@ pub async fn delete(
 ) -> Result<StatusCode, UcError> {
     let existing = catalog::get_by_name(&state.pool, &name).await?;
 
+    // The catalog's owner or a metastore admin: within upstream's delete
+    // expression (metastore OWNER, or catalog OWNER/MANAGE), so the upstream
+    // model asks nothing more.
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
-        let allowed = state
-            .authorizer
-            .authorize(user.id, existing.id, Privilege::Owner)
-            .await?;
+        let allowed = state.authorizer.owns(user.id, existing.id).await?;
         if !allowed {
             return Err(UcError::permission_denied(
                 "OWNER privilege required on catalog",

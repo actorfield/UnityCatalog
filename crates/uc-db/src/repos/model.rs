@@ -87,6 +87,13 @@ pub async fn get_model_by_schema_and_name(
         .and_then(model_of)
 }
 
+pub async fn get_model_by_id(store: &Store, id: Uuid) -> Result<RegisteredModelRow, UcError> {
+    let snap = store.snapshot().await;
+    snap.get(EntityKind::RegisteredModel, id)
+        .ok_or_else(|| UcError::new(ErrorCode::NotFound, format!("Model '{id}' not found")))
+        .and_then(model_of)
+}
+
 pub async fn list_models(
     store: &Store,
     schema_id: Uuid,

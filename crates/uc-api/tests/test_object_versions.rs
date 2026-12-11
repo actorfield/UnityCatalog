@@ -88,6 +88,8 @@ async fn setup() -> (RbacApp, String, uuid::Uuid) {
     };
     grant(OWNER, s.id, Privilege::Owner).await;
     grant(CAT_OWNER, c.id, Privilege::Owner).await;
+    // Creating in the schema takes USE_CATALOG under the upstream model.
+    rbac.grant_usage(OWNER, "c", "s").await;
     let v = ok(rbac
         .call(
             OWNER,
@@ -107,6 +109,9 @@ async fn setup() -> (RbacApp, String, uuid::Uuid) {
     grant(READER, vid, Privilege::ReadVolume).await;
     grant(MANAGER, vid, Privilege::Manage).await;
     grant(MANAGER, vid, Privilege::AllPrivileges).await;
+    for sub in [CAT_OWNER, WRITER, READER, MANAGER] {
+        rbac.grant_usage(sub, "c", "s").await;
+    }
     (rbac, location, vid)
 }
 
@@ -159,6 +164,11 @@ async fn managing_versions_is_for_the_volume_owner_direct_or_inherited() {
     let url = format!("{loc}/a/doc.txt");
     for sub in [OWNER, CAT_OWNER, ADMIN] {
         let r = path_creds(&rbac, sub, &url, MANAGE).await;
+        // The upstream model asks OWNER of the volume itself, as for writes.
+        if rbac.upstream() && sub != OWNER {
+            assert_forbidden(&r);
+            continue;
+        }
         assert_vended(&rbac, &r, &url, CredentialOperation::ManageVersions);
     }
 }
@@ -238,9 +248,16 @@ async fn a_table_needs_its_owner_and_modify_is_not_enough() {
     }
     let url = "s3://bkt/ext/t/part-0.parquet";
     assert_forbidden(&path_creds(&rbac, "modifier", url, MANAGE).await);
-    // OWNER of schema `c.s`, so of the table.
+    // OWNER of schema `c.s`, so of the table; under the upstream model only
+    // the table's own OWNER, here the admin who created it.
     let r = path_creds(&rbac, OWNER, url, MANAGE).await;
-    assert_vended(&rbac, &r, url, CredentialOperation::ManageVersions);
+    if rbac.upstream() {
+        assert_forbidden(&r);
+        let r = path_creds(&rbac, ADMIN, url, MANAGE).await;
+        assert_vended(&rbac, &r, url, CredentialOperation::ManageVersions);
+    } else {
+        assert_vended(&rbac, &r, url, CredentialOperation::ManageVersions);
+    }
 }
 
 #[tokio::test]

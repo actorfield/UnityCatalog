@@ -135,6 +135,64 @@ Iceberg REST catalog (`/api/2.1/unity-catalog/iceberg/*`).
 
 RBAC uses [Casbin](https://casbin.org/) with a hierarchical model: Metastore → Catalog → Schema → Table/Volume/Function/Model.
 
+### Authorization models
+
+`--authz-model` (env `UC_AUTHZ_MODEL`) picks how grants are checked.
+
+- `cascade`, the default, is this server's own model: every grant, OWNER
+  included, covers everything below the object, and no usage grants are needed.
+  Catalog, schema and external location metadata is visible to every caller.
+- `upstream` checks as upstream Unity Catalog does (`AuthorizeExpressions` and
+  each service's `@AuthorizeExpression`), on top of this server's own checks,
+  so it never allows what `cascade` denies:
+  - OWNER covers its own object only. Other grants still cover what is below.
+  - A privilege held on a catalog or schema counts below it only with
+    `USE_CATALOG` on the catalog and `USE_SCHEMA` on the schema in between. A
+    table's `SELECT` needs both; a schema's `MANAGE` needs `USE_CATALOG`; a
+    catalog's OWNER or `MANAGE` needs nothing more.
+  - Get and list need that for catalogs, schemas, tables, volumes, functions
+    and models, and lists show only what the caller could get. External
+    locations need OWNER, `MANAGE` or a privilege on their files.
+  - Update, delete and grant changes need OWNER or `MANAGE` with the usage
+    between. A metastore admin who holds nothing in the catalog may only change
+    an object's owner.
+  - Create needs usage and the create privilege on the parent (`CREATE_TABLE`
+    and `USE_SCHEMA` on the schema, and `USE_CATALOG`).
+  - Credentials and other data access (table, volume, path, model version and
+    function credentials, Delta commits, file objects) need usage above the
+    object and a privilege on the object itself: reading a table needs `SELECT`
+    on it, writing needs `SELECT` and `MODIFY`, or OWNER of the table. Owning
+    its schema or catalog is not enough.
+
+Before switching a deployment to `upstream`, grant every principal that works
+inside a catalog `USE_CATALOG` on it and `USE_SCHEMA` on its schemas. Replace
+access that relied on owning a parent with explicit privileges on the objects.
+To see what is still missing, a metastore admin can call:
+
+```
+GET /api/1.0/unity-control/authz/upstream-check
+```
+
+It evaluates the live grants under both models, as the handlers check them, and
+lists, per user, each `(securable_type, full_name, action)` that `cascade`
+allows and `upstream` would deny. An empty `principals` list means nobody loses
+access. The actions are:
+
+- catalogs: `GET`, `UPDATE`, `CREATE_SCHEMA`
+- schemas: `GET`, `UPDATE`, `CREATE_TABLE` (staging tables too),
+  `CREATE_VOLUME`, `CREATE_FUNCTION`, `CREATE_MODEL`
+- tables, volumes, functions and registered models: `GET`, `DELETE`,
+  `READ_DATA`, `WRITE_DATA`
+- file objects (`FILE`, named `<volume>/<path>`): `GET`, `DELETE`,
+  `READ_DATA`, `WRITE_DATA` through a grant on the object
+- external locations: `GET`
+
+Catalog, schema and external location `GET` are open to every caller under
+`cascade`, so a user with no grant there is listed as losing them.
+Changing grants is not listed separately: under `upstream` it asks the same as
+`UPDATE` on a catalog or schema, `DELETE` on an object, and usage on a file
+object, as every file action does.
+
 ## Groups
 
 Flat groups of users, managed through SCIM at
@@ -335,6 +393,8 @@ itself.
 --function-runtimes       Runtimes a function may name as external_language,
                           besides SQL (comma-separated; env
                           UC_FUNCTION_RUNTIMES). Unset: any.
+--authz-model             cascade (default) or upstream; see Authentication
+                          (env UC_AUTHZ_MODEL)
 ```
 
 ## Development

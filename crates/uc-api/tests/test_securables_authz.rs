@@ -123,9 +123,14 @@ async fn grant(
     .await
 }
 
+/// Grant `p` as the admin. Below the catalog, also the usage the upstream
+/// model asks above it, as a deployment grants it.
 async fn admin_grant(app: &RbacApp, securable: &str, full_name: &str, principal: &str, p: &str) {
     let (s, b) = grant(app, ADMIN, securable, full_name, principal, &[p], &[]).await;
     assert_eq!(s, StatusCode::OK, "{b}");
+    if securable != "catalog" {
+        app.grant_usage(principal, "c", "s").await;
+    }
 }
 
 fn id_of(body: &Value, path: &str) -> Uuid {
@@ -249,6 +254,7 @@ async fn manage_may_delete_read_privilege_may_not() {
 #[tokio::test]
 async fn manage_may_change_grants_but_not_ownership() {
     let app = setup().await;
+    app.grant_usage("bob", "c", "s").await;
     for (path, name, securable, read) in SECURABLES {
         admin_grant(&app, securable, name, "mgr", "MANAGE").await;
         let (s, b) = grant(&app, "mgr", securable, name, "bob", &[read], &[]).await;
@@ -518,6 +524,7 @@ async fn function_owner_transfer_moves_the_owner_grant() {
     .await;
     assert_eq!(b["owner"], "bob");
     assert_eq!(direct_owners(&app, id).await, vec![bob]);
+    app.grant_usage("bob", "c", "s").await;
     ok(&app, "bob", "DELETE", &format!("{UC}/functions/{F}"), None).await;
 }
 

@@ -68,11 +68,23 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      # Every RbacApp suite again under the upstream model (#21): its tests
+      # grant the usage a deployment would, and branch where it denies more.
+      - name: Test the API under the upstream authorization model
+        run: cargo test -p uc-api --tests
+        env:
+          UC_TEST_AUTHZ_MODEL: upstream
+
   # The official Unity Catalog Spark connector against this server with
   # authorization on: a user with access creates, writes and reads a Delta
-  # table; a user without gets 403 (tests/spark/spark_rbac.py).
+  # table; a user without gets 403 (tests/spark/spark_rbac.py). Under both
+  # authorization models (#21).
   spark:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        authz-model: [cascade, upstream]
     steps:
       - uses: actions/checkout@v4
 
@@ -106,6 +118,8 @@ jobs:
 
       - name: Spark client check
         run: tests/spark/run.sh
+        env:
+          UC_AUTHZ_MODEL: ${{ matrix.authz-model }}
 
   build:
     if: github.event_name == 'push'

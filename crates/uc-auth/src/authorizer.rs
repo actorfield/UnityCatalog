@@ -21,6 +21,13 @@ pub trait Authorizer: Send + Sync {
         resource: Uuid,
         privileges: &[Privilege],
     ) -> Result<bool, UcError>;
+    /// Whether `principal`, or a group it is in, holds OWNER on `resource` or
+    /// on one of its ancestors. The same under every [`AuthzModel`].
+    async fn owns(&self, principal: Uuid, resource: Uuid) -> Result<bool, UcError>;
+    /// A copy in memory of every grant, membership and object link, matched
+    /// under `model`: to see what another model would answer. `None` when
+    /// there is no policy (authorization off).
+    async fn under_model(&self, model: AuthzModel) -> Result<Option<Arc<dyn Authorizer>>, UcError>;
     async fn grant(
         &self,
         principal: Uuid,
@@ -73,6 +80,54 @@ fn membership(group: Uuid, member: Uuid) -> Vec<String> {
     vec![group.to_string(), member.to_string()]
 }
 
+fn enforce(
+    enforcer: &Enforcer,
+    principal: Uuid,
+    resource: &str,
+    privilege: &Privilege,
+) -> Result<bool, UcError> {
+    enforcer
+        .enforce((principal.to_string(), resource, privilege.as_casbin_str()))
+        .map_err(|e| UcError::new(ErrorCode::Internal, format!("Casbin enforce failed: {}", e)))
+}
+
+// ── Casbin models ─────────────────────────────────────────────────────────────
+
+/// Which casbin model decides `authorize`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AuthzModel {
+    /// Every grant, OWNER included, covers the object's descendants.
+    #[default]
+    Cascade,
+    /// As upstream Unity Catalog: OWNER covers its own object only; other
+    /// grants still cover descendants (actorfield/UnityCatalog#21).
+    Upstream,
+}
+
+impl AuthzModel {
+    fn conf(self) -> &'static str {
+        match self {
+            // Copied from the Java project, then made to cascade OWNER.
+            Self::Cascade => include_str!("../resources/jcasbin_auth_model.conf"),
+            Self::Upstream => include_str!("../resources/upstream_auth_model.conf"),
+        }
+    }
+}
+
+impl std::str::FromStr for AuthzModel {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "cascade" => Ok(Self::Cascade),
+            "upstream" => Ok(Self::Upstream),
+            _ => Err(format!(
+                "unknown authorization model '{s}': expected cascade or upstream"
+            )),
+        }
+    }
+}
+
 // ── UcAuthorizer (JCasbin-backed) ─────────────────────────────────────────────
 
 pub struct UcAuthorizer {
@@ -80,14 +135,11 @@ pub struct UcAuthorizer {
 }
 
 impl UcAuthorizer {
-    /// The casbin model is embedded from the file copied from the Java project.
-    const MODEL: &'static str = include_str!("../resources/jcasbin_auth_model.conf");
-
     /// Initialize with an in-memory adapter (for testing).
-    pub async fn new_in_memory() -> Result<Self, UcError> {
+    pub async fn new_in_memory(model: AuthzModel) -> Result<Self, UcError> {
         use casbin::{DefaultModel, MemoryAdapter};
 
-        let model = DefaultModel::from_str(Self::MODEL).await.map_err(|e| {
+        let model = DefaultModel::from_str(model.conf()).await.map_err(|e| {
             UcError::new(
                 ErrorCode::Internal,
                 format!("Casbin model load failed: {}", e),
@@ -111,11 +163,11 @@ impl UcAuthorizer {
 
     /// Initialize with a DB-backed adapter so policies survive restarts.
     /// Loads existing policies from `casbin_rule` table on startup.
-    pub async fn new_with_db(pool: uc_db::AnyPool) -> Result<Self, UcError> {
+    pub async fn new_with_db(pool: uc_db::AnyPool, model: AuthzModel) -> Result<Self, UcError> {
         use crate::db_adapter::SqlxAdapter;
         use casbin::DefaultModel;
 
-        let model = DefaultModel::from_str(Self::MODEL).await.map_err(|e| {
+        let model = DefaultModel::from_str(model.conf()).await.map_err(|e| {
             UcError::new(
                 ErrorCode::Internal,
                 format!("Casbin model load failed: {}", e),
@@ -186,13 +238,66 @@ impl Authorizer for UcAuthorizer {
         privilege: Privilege,
     ) -> Result<bool, UcError> {
         let enforcer = self.enforcer.read().await;
-        enforcer
-            .enforce((
-                principal.to_string(),
-                resource.to_string(),
-                privilege.as_casbin_str(),
-            ))
-            .map_err(|e| UcError::new(ErrorCode::Internal, format!("Casbin enforce failed: {}", e)))
+        enforce(&enforcer, principal, &resource.to_string(), &privilege)
+    }
+
+    async fn owns(&self, principal: Uuid, resource: Uuid) -> Result<bool, UcError> {
+        let enforcer = self.enforcer.read().await;
+        // The `g2` rows by reference: `get_named_grouping_policy` copies them
+        // all, and this runs for every denied check under the upstream model.
+        let links = enforcer
+            .get_model()
+            .get_model()
+            .get("g")
+            .and_then(|groupings| groupings.get("g2"))
+            .map(|g2| g2.get_policy());
+        // The object, then each ancestor through its `g2` row [child, parent].
+        // OWNER is asked of each one exactly, so the cascade model, which
+        // would answer on the first, and the upstream model agree.
+        let resource = resource.to_string();
+        let mut pending = vec![resource.as_str()];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(object) = pending.pop() {
+            if !seen.insert(object) {
+                continue;
+            }
+            if enforce(&enforcer, principal, object, &Privilege::Owner)? {
+                return Ok(true);
+            }
+            pending.extend(
+                links
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|row| match row.as_slice() {
+                        [child, parent, ..] if child == object => Some(parent.as_str()),
+                        _ => None,
+                    }),
+            );
+        }
+        Ok(false)
+    }
+
+    async fn under_model(&self, model: AuthzModel) -> Result<Option<Arc<dyn Authorizer>>, UcError> {
+        let copy = Self::new_in_memory(model).await?;
+        {
+            let source = self.enforcer.read().await;
+            let mut target = copy.enforcer.write().await;
+            let failed = |e: casbin::Error| {
+                UcError::new(ErrorCode::Internal, format!("Casbin copy failed: {e}"))
+            };
+            target
+                .add_policies(source.get_policy())
+                .await
+                .map_err(failed)?;
+            // `g3` is seeded by `new_in_memory`.
+            for kind in ["g", "g2"] {
+                target
+                    .add_named_grouping_policies(kind, source.get_named_grouping_policy(kind))
+                    .await
+                    .map_err(failed)?;
+            }
+        }
+        Ok(Some(Arc::new(copy)))
     }
 
     async fn authorize_any(
@@ -462,6 +567,12 @@ impl Authorizer for AllowingAuthorizer {
     ) -> Result<bool, UcError> {
         Ok(true)
     }
+    async fn owns(&self, _p: Uuid, _r: Uuid) -> Result<bool, UcError> {
+        Ok(true)
+    }
+    async fn under_model(&self, _m: AuthzModel) -> Result<Option<Arc<dyn Authorizer>>, UcError> {
+        Ok(None)
+    }
     async fn grant(&self, _p: Uuid, _r: Uuid, _priv: Privilege) -> Result<(), UcError> {
         Ok(())
     }
@@ -569,7 +680,9 @@ mod tests {
 
     #[tokio::test]
     async fn init_admin_grants_owner_on_metastore() {
-        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let auth = UcAuthorizer::new_in_memory(AuthzModel::Cascade)
+            .await
+            .unwrap();
         let admin = Uuid::now_v7();
         let metastore = Uuid::now_v7();
 
@@ -585,7 +698,9 @@ mod tests {
 
     #[tokio::test]
     async fn init_admin_allows_create_catalog_via_authorize_any() {
-        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let auth = UcAuthorizer::new_in_memory(AuthzModel::Cascade)
+            .await
+            .unwrap();
         let admin = Uuid::now_v7();
         let metastore = Uuid::now_v7();
         auth.init_admin(admin, metastore).await.unwrap();
@@ -606,7 +721,9 @@ mod tests {
 
     #[tokio::test]
     async fn uc_authorizer_grant_and_check() {
-        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let auth = UcAuthorizer::new_in_memory(AuthzModel::Cascade)
+            .await
+            .unwrap();
         let principal = Uuid::now_v7();
         let resource = Uuid::now_v7();
 
@@ -634,7 +751,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_grant_to_a_group_authorizes_its_members_while_they_are_members() {
-        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let auth = UcAuthorizer::new_in_memory(AuthzModel::Cascade)
+            .await
+            .unwrap();
         let (group, ann, bob) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         let (schema, table) = (Uuid::now_v7(), Uuid::now_v7());
         auth.add_hierarchy_child(schema, table).await.unwrap();
@@ -664,7 +783,9 @@ mod tests {
 
     #[tokio::test]
     async fn removing_a_group_or_a_user_removes_their_links() {
-        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let auth = UcAuthorizer::new_in_memory(AuthzModel::Cascade)
+            .await
+            .unwrap();
         let (group, ann, bob, resource) = (
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -697,7 +818,9 @@ mod tests {
 
     #[tokio::test]
     async fn uc_authorizer_revoke() {
-        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let auth = UcAuthorizer::new_in_memory(AuthzModel::Cascade)
+            .await
+            .unwrap();
         let p = Uuid::now_v7();
         let r = Uuid::now_v7();
         auth.grant(p, r, Privilege::Owner).await.unwrap();
@@ -708,7 +831,9 @@ mod tests {
 
     #[tokio::test]
     async fn uc_authorizer_authorize_any() {
-        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let auth = UcAuthorizer::new_in_memory(AuthzModel::Cascade)
+            .await
+            .unwrap();
         let p = Uuid::now_v7();
         let r = Uuid::now_v7();
         auth.grant(p, r, Privilege::Select).await.unwrap();
@@ -726,7 +851,9 @@ mod tests {
 
     #[tokio::test]
     async fn uc_authorizer_list_privileges() {
-        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let auth = UcAuthorizer::new_in_memory(AuthzModel::Cascade)
+            .await
+            .unwrap();
         let p = Uuid::now_v7();
         let r = Uuid::now_v7();
         auth.grant(p, r, Privilege::Select).await.unwrap();
@@ -739,7 +866,9 @@ mod tests {
 
     #[tokio::test]
     async fn uc_authorizer_list_grants_on_resource() {
-        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let auth = UcAuthorizer::new_in_memory(AuthzModel::Cascade)
+            .await
+            .unwrap();
         let p1 = Uuid::now_v7();
         let p2 = Uuid::now_v7();
         let r = Uuid::now_v7();
@@ -751,7 +880,9 @@ mod tests {
 
     #[tokio::test]
     async fn uc_authorizer_hierarchy() {
-        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let auth = UcAuthorizer::new_in_memory(AuthzModel::Cascade)
+            .await
+            .unwrap();
         let parent = Uuid::now_v7();
         let child = Uuid::now_v7();
         // Should not error
@@ -763,7 +894,9 @@ mod tests {
 
     #[tokio::test]
     async fn owner_implies_all_specific_privileges() {
-        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let auth = UcAuthorizer::new_in_memory(AuthzModel::Cascade)
+            .await
+            .unwrap();
         let p = Uuid::now_v7();
         let r = Uuid::now_v7();
         auth.grant(p, r, Privilege::Owner).await.unwrap();
@@ -786,7 +919,9 @@ mod tests {
 
     #[tokio::test]
     async fn all_privileges_implies_specifics_but_not_owner() {
-        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let auth = UcAuthorizer::new_in_memory(AuthzModel::Cascade)
+            .await
+            .unwrap();
         let p = Uuid::now_v7();
         let r = Uuid::now_v7();
         auth.grant(p, r, Privilege::AllPrivileges).await.unwrap();
@@ -798,7 +933,9 @@ mod tests {
 
     #[tokio::test]
     async fn specific_grant_does_not_imply_others() {
-        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let auth = UcAuthorizer::new_in_memory(AuthzModel::Cascade)
+            .await
+            .unwrap();
         let p = Uuid::now_v7();
         let r = Uuid::now_v7();
         auth.grant(p, r, Privilege::Select).await.unwrap();
@@ -811,7 +948,9 @@ mod tests {
 
     #[tokio::test]
     async fn owner_cascades_down_object_hierarchy() {
-        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let auth = UcAuthorizer::new_in_memory(AuthzModel::Cascade)
+            .await
+            .unwrap();
         let user = Uuid::now_v7();
         let catalog = Uuid::now_v7();
         let schema = Uuid::now_v7();
@@ -836,7 +975,9 @@ mod tests {
 
     #[tokio::test]
     async fn grant_on_parent_covers_child_not_upward() {
-        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let auth = UcAuthorizer::new_in_memory(AuthzModel::Cascade)
+            .await
+            .unwrap();
         let schema = Uuid::now_v7();
         let table = Uuid::now_v7();
         auth.add_hierarchy_child(schema, table).await.unwrap();
@@ -858,7 +999,9 @@ mod tests {
 
     #[tokio::test]
     async fn remove_hierarchy_children_unlinks_resource_from_parent() {
-        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let auth = UcAuthorizer::new_in_memory(AuthzModel::Cascade)
+            .await
+            .unwrap();
         let user = Uuid::now_v7();
         let schema = Uuid::now_v7();
         let table = Uuid::now_v7();
@@ -886,7 +1029,9 @@ mod tests {
 
     #[tokio::test]
     async fn remove_grants_on_resource_drops_only_that_resources_rows() {
-        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let auth = UcAuthorizer::new_in_memory(AuthzModel::Cascade)
+            .await
+            .unwrap();
         let (p1, p2) = (Uuid::now_v7(), Uuid::now_v7());
         let (gone, kept) = (Uuid::now_v7(), Uuid::now_v7());
         auth.grant(p1, gone, Privilege::Owner).await.unwrap();
@@ -904,7 +1049,9 @@ mod tests {
 
     #[tokio::test]
     async fn owner_implies_manage_but_all_privileges_does_not() {
-        let auth = UcAuthorizer::new_in_memory().await.unwrap();
+        let auth = UcAuthorizer::new_in_memory(AuthzModel::Cascade)
+            .await
+            .unwrap();
         let (owner, all, mgr) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         let r = Uuid::now_v7();
         auth.grant(owner, r, Privilege::Owner).await.unwrap();
@@ -915,6 +1062,164 @@ mod tests {
         // MANAGE confers no data access and is not OWNER.
         assert!(!auth.authorize(mgr, r, Privilege::Select).await.unwrap());
         assert!(!auth.authorize(mgr, r, Privilege::Owner).await.unwrap());
+    }
+
+    // ── Upstream model: OWNER on its own object only ──────────────────────────
+
+    /// catalog -> schema -> table, under `model`.
+    async fn hierarchy(model: AuthzModel) -> (UcAuthorizer, Uuid, Uuid, Uuid) {
+        let auth = UcAuthorizer::new_in_memory(model).await.unwrap();
+        let (catalog, schema, table) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        auth.add_hierarchy_child(catalog, schema).await.unwrap();
+        auth.add_hierarchy_child(schema, table).await.unwrap();
+        (auth, catalog, schema, table)
+    }
+
+    #[tokio::test]
+    async fn upstream_owner_does_not_cascade_but_owns_does() {
+        let (auth, _, schema, table) = hierarchy(AuthzModel::Upstream).await;
+        let user = Uuid::now_v7();
+        auth.grant(user, schema, Privilege::Owner).await.unwrap();
+
+        assert!(auth
+            .authorize(user, schema, Privilege::Owner)
+            .await
+            .unwrap());
+        assert!(auth
+            .authorize(user, schema, Privilege::Select)
+            .await
+            .unwrap());
+        assert!(!auth.authorize(user, table, Privilege::Owner).await.unwrap());
+        assert!(!auth
+            .authorize(user, table, Privilege::Select)
+            .await
+            .unwrap());
+        assert!(auth.owns(user, table).await.unwrap());
+        assert!(auth.owns(user, schema).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn upstream_owner_implies_privileges_on_its_object() {
+        let (auth, _, _, table) = hierarchy(AuthzModel::Upstream).await;
+        let user = Uuid::now_v7();
+        auth.grant(user, table, Privilege::Owner).await.unwrap();
+        for req in [Privilege::Select, Privilege::Modify, Privilege::Manage] {
+            assert!(
+                auth.authorize(user, table, req.clone()).await.unwrap(),
+                "{req:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_other_grants_still_cascade() {
+        let (auth, catalog, schema, table) = hierarchy(AuthzModel::Upstream).await;
+        let (user, admin) = (Uuid::now_v7(), Uuid::now_v7());
+        auth.grant(user, schema, Privilege::Select).await.unwrap();
+        auth.grant(admin, catalog, Privilege::AllPrivileges)
+            .await
+            .unwrap();
+
+        assert!(auth
+            .authorize(user, table, Privilege::Select)
+            .await
+            .unwrap());
+        assert!(!auth
+            .authorize(user, catalog, Privilege::Select)
+            .await
+            .unwrap());
+        assert!(auth
+            .authorize(admin, table, Privilege::Modify)
+            .await
+            .unwrap());
+        assert!(!auth
+            .authorize(admin, table, Privilege::Owner)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn upstream_grants_to_a_group_reach_its_members() {
+        let (auth, _, schema, table) = hierarchy(AuthzModel::Upstream).await;
+        let (readers, owners, ann) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        auth.grant(readers, schema, Privilege::Select)
+            .await
+            .unwrap();
+        auth.grant(owners, schema, Privilege::Owner).await.unwrap();
+        auth.add_member(readers, ann).await.unwrap();
+        auth.add_member(owners, ann).await.unwrap();
+
+        assert!(auth.authorize(ann, table, Privilege::Select).await.unwrap());
+        assert!(auth.authorize(ann, schema, Privilege::Owner).await.unwrap());
+        assert!(!auth.authorize(ann, table, Privilege::Owner).await.unwrap());
+        assert!(auth.owns(ann, table).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn owns_is_the_same_under_both_models() {
+        for model in [AuthzModel::Cascade, AuthzModel::Upstream] {
+            let (auth, catalog, schema, table) = hierarchy(model).await;
+            let (owner, reader, group, member) = (
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+            );
+            auth.grant(owner, catalog, Privilege::Owner).await.unwrap();
+            auth.grant(reader, catalog, Privilege::AllPrivileges)
+                .await
+                .unwrap();
+            auth.grant(group, schema, Privilege::Owner).await.unwrap();
+            auth.add_member(group, member).await.unwrap();
+
+            for object in [catalog, schema, table] {
+                assert!(auth.owns(owner, object).await.unwrap(), "{model:?}");
+                assert!(!auth.owns(reader, object).await.unwrap(), "{model:?}");
+            }
+            assert!(!auth.owns(member, catalog).await.unwrap(), "{model:?}");
+            assert!(auth.owns(member, schema).await.unwrap(), "{model:?}");
+            assert!(auth.owns(member, table).await.unwrap(), "{model:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn under_model_copies_the_policy_into_the_other_model() {
+        let (auth, _, schema, table) = hierarchy(AuthzModel::Cascade).await;
+        let (group, ann) = (Uuid::now_v7(), Uuid::now_v7());
+        auth.grant(group, schema, Privilege::Owner).await.unwrap();
+        auth.add_member(group, ann).await.unwrap();
+        assert!(auth.authorize(ann, table, Privilege::Select).await.unwrap());
+
+        let upstream = auth
+            .under_model(AuthzModel::Upstream)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(upstream
+            .authorize(ann, schema, Privilege::Select)
+            .await
+            .unwrap());
+        assert!(!upstream
+            .authorize(ann, table, Privilege::Select)
+            .await
+            .unwrap());
+        assert!(upstream.owns(ann, table).await.unwrap());
+        // A copy: changing it leaves the original alone.
+        upstream.remove_member(group, ann).await.unwrap();
+        assert!(auth.authorize(ann, table, Privilege::Select).await.unwrap());
+        assert!(AllowingAuthorizer
+            .under_model(AuthzModel::Upstream)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn authz_model_parses_its_names_only() {
+        assert_eq!("cascade".parse(), Ok(AuthzModel::Cascade));
+        assert_eq!("upstream".parse(), Ok(AuthzModel::Upstream));
+        assert!("Upstream".parse::<AuthzModel>().is_err());
+        assert_eq!(AuthzModel::default(), AuthzModel::Cascade);
     }
 
     // ── ABAC capability ───────────────────────────────────────────────────────

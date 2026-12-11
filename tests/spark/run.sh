@@ -7,6 +7,8 @@
 #   cargo build -p uc-server && tests/spark/run.sh
 #
 # Ports, the binary and the Python are overridable through the environment.
+# UC_AUTHZ_MODEL (cascade or upstream) reaches uc-server as its
+# --authz-model; CI runs the check under each.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"

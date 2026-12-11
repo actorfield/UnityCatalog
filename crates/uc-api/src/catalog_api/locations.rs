@@ -14,7 +14,8 @@ use uc_errors::{ErrorCode, UcError};
 use uc_types::Privilege;
 use uuid::Uuid;
 
-use super::helpers::get_user;
+use super::helpers::{get_user, holds_any};
+use super::upstream::{self, Check, Place};
 use crate::state::AppState;
 
 /// What the location is for, which decides the privilege needed on the
@@ -168,7 +169,7 @@ enum Need {
 impl Need {
     async fn met(&self, state: &AppState, user_id: Uuid, id: Uuid) -> Result<bool, UcError> {
         match self {
-            Self::Any(p) => state.authorizer.authorize_any(user_id, id, p).await,
+            Self::Any(p) => holds_any(state, user_id, id, p).await,
             Self::VolumeWrite => super::helpers::can_write_volume(state, user_id, id).await,
         }
     }
@@ -257,16 +258,30 @@ pub async fn authorize_path(
         if manage {
             return manage_versions(state, user_id, url, o).await;
         }
-        let need = match (o.kind, write) {
-            ("table", false) => Need::Any(&[Privilege::Select]),
-            ("table", true) => Need::Any(&[Privilege::Modify]),
-            ("volume", false) => Need::Any(&[Privilege::ReadVolume]),
-            ("volume", true) => Need::VolumeWrite,
-            ("registered model", false) => Need::Any(&[Privilege::Execute]),
-            ("registered model", true) => Need::Any(&[Privilege::Owner]),
+        // What this server needs, and what the upstream model adds: its path
+        // credential expression, and for a function (which upstream has no
+        // credentials for) the same as its function credentials.
+        let (need, data) = match (o.kind, write) {
+            ("table", false) => (Need::Any(&[Privilege::Select]), upstream::TABLE_READERS),
+            ("table", true) => (Need::Any(&[Privilege::Modify]), upstream::TABLE_WRITERS),
+            ("volume", false) => (
+                Need::Any(&[Privilege::ReadVolume]),
+                upstream::VOLUME_READERS,
+            ),
+            ("volume", true) => (Need::VolumeWrite, upstream::VOLUME_WRITERS),
+            ("registered model", false) => {
+                (Need::Any(&[Privilege::Execute]), upstream::MODEL_READERS)
+            }
+            ("registered model", true) => (Need::Any(&[Privilege::Owner]), upstream::MODEL_WRITERS),
             // MANAGE edits a function's content, so it reads it too.
-            ("function", false) => Need::Any(&[Privilege::Execute, Privilege::Manage]),
-            ("function", true) => Need::Any(&[Privilege::Owner, Privilege::Manage]),
+            ("function", false) => (
+                Need::Any(&[Privilege::Execute, Privilege::Manage]),
+                upstream::MODEL_READERS,
+            ),
+            ("function", true) => (
+                Need::Any(&[Privilege::Owner, Privilege::Manage]),
+                upstream::MODEL_WRITERS,
+            ),
             // A staging table's credentials come from its own endpoint, for
             // its creator only.
             _ => {
@@ -277,10 +292,14 @@ pub async fn authorize_path(
             }
         };
         if need.met(state, user_id, o.id).await? {
+            require_on_holder(state, user_id, o, |p| Check::Data(p, data)).await?;
             return Ok(PathGrant::Securable);
         }
         if o.kind == "volume" {
             if file_grant_allows(state, user_id, o.id, &o.url, url, write).await? {
+                // As every action on a file object: usage on the volume's
+                // catalog and schema.
+                require_on_holder(state, user_id, o, Check::Usage).await?;
                 return Ok(PathGrant::FileObject);
             }
             return Err(UcError::permission_denied(format!(
@@ -334,6 +353,34 @@ pub async fn authorize_path(
     }
 }
 
+/// Under the upstream model, the check `check` builds on the table, volume,
+/// model or function holding a path.
+async fn require_on_holder(
+    state: &AppState,
+    user_id: Uuid,
+    holder: &location::Owner,
+    check: impl FnOnce(Place) -> Check<'static>,
+) -> Result<(), UcError> {
+    use uc_db::repos::{function, model, table, volume};
+    if !upstream::enforced(state) {
+        return Ok(());
+    }
+    let pool = &state.pool;
+    let schema = match holder.kind {
+        "table" => table::get_by_id(pool, holder.id).await?.schema_id,
+        "volume" => volume::get_by_id(pool, holder.id).await?.schema_id,
+        "function" => function::get_by_id(pool, holder.id).await?.schema_id,
+        "registered model" => model::get_model_by_id(pool, holder.id).await?.schema_id,
+        kind => {
+            return Err(UcError::permission_denied(format!(
+                "a {kind} holds no data of its own"
+            )))
+        }
+    };
+    let place = Place::of_object(state, schema, holder.id).await?;
+    upstream::require(state, user_id, check(place)).await
+}
+
 /// [`PathAccess::ManageVersions`] on `url`, held by `holder`: OWNER on the
 /// holder, for a key strictly below its location. The holder's own location
 /// is refused because listing its versions by prefix would also list the
@@ -359,11 +406,14 @@ async fn manage_versions(
             holder.kind, holder.url
         )));
     }
-    if state
-        .authorizer
-        .authorize(user_id, holder.id, Privilege::Owner)
-        .await?
-    {
+    if state.authorizer.owns(user_id, holder.id).await? {
+        // Upstream has no such operation. Deleting versions is a stronger
+        // write, so under the upstream model it asks what writing does:
+        // OWNER of the securable itself, with usage.
+        require_on_holder(state, user_id, holder, |p| {
+            Check::Data(p, &[Privilege::Owner])
+        })
+        .await?;
         Ok(PathGrant::Securable)
     } else {
         Err(UcError::permission_denied(format!(
@@ -398,11 +448,7 @@ async fn file_grant_allows(
         &[Privilege::ReadFiles]
     };
     for p in needed {
-        if !state
-            .authorizer
-            .authorize(user_id, file.id, p.clone())
-            .await?
-        {
+        if !holds_any(state, user_id, file.id, std::slice::from_ref(p)).await? {
             return Ok(false);
         }
     }

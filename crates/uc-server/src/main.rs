@@ -5,7 +5,7 @@ mod telemetry;
 
 use tracing::info;
 use uc_api::{limits::Limits, state::AppState};
-use uc_auth::{AllowingAuthorizer, JwkSet, OidcConfig, UcAuthorizer};
+use uc_auth::{AllowingAuthorizer, AuthzModel, JwkSet, OidcConfig, UcAuthorizer};
 use uc_credentials::CloudCredentialVendor;
 use uc_db::{
     repos::{metastore, user},
@@ -93,6 +93,17 @@ struct Args {
     /// doesn't pass it (local dev, tests, --no-auth setups).
     #[arg(long, env = "OPERATOR_EXTERNAL_ID", value_delimiter = ',')]
     operator_external_id: Vec<String>,
+
+    /// How grants are checked: `cascade` (default), where every grant, OWNER
+    /// included, covers the object's descendants and no usage grants are
+    /// needed; or `upstream`, as upstream Unity Catalog, which denies more:
+    /// USE_CATALOG / USE_SCHEMA above any object privilege, OWNER on its own
+    /// object only, and credentials only with a privilege on the object
+    /// itself. Before switching, have a metastore admin call
+    /// `GET /api/1.0/unity-control/authz/upstream-check`, which lists who
+    /// would lose access, and grant what it names.
+    #[arg(long, env = "UC_AUTHZ_MODEL", default_value = "cascade")]
+    authz_model: AuthzModel,
 
     #[arg(long, default_value = "info")]
     log_level: String,
@@ -277,8 +288,11 @@ async fn main() -> anyhow::Result<()> {
         info!("Authorization disabled — all requests allowed");
         Arc::new(AllowingAuthorizer)
     } else {
-        info!("Authorization enabled — loading casbin policies from DB");
-        let uc_auth = UcAuthorizer::new_with_db(pool.clone())
+        info!(
+            "Authorization enabled ({:?} model) — loading casbin policies from DB",
+            args.authz_model
+        );
+        let uc_auth = UcAuthorizer::new_with_db(pool.clone(), args.authz_model)
             .await
             .context("Failed to initialize casbin authorizer")?;
         Arc::new(uc_auth)
@@ -368,7 +382,8 @@ async fn main() -> anyhow::Result<()> {
         oidc_config,
     )
     .with_limits(args.limits.into())
-    .with_function_runtimes(args.function_runtimes);
+    .with_function_runtimes(args.function_runtimes)
+    .with_authz_model(args.authz_model);
 
     // ── 9. Router assembly ────────────────────────────────────────────────────
     // /delta/v1 is not served: its handlers don't authorize the caller.

@@ -1,5 +1,9 @@
 use crate::{
-    catalog_api::{helpers::*, locations::validate_location},
+    catalog_api::{
+        helpers::*,
+        locations::validate_location,
+        upstream::{self, Check},
+    },
     state::AppState,
 };
 use axum::{
@@ -76,8 +80,11 @@ pub async fn create(
     ))
 }
 
+/// Every location, under the cascade model; under the upstream model, those
+/// the caller may get.
 pub async fn list(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Query(params): Query<ListParams>,
 ) -> Result<Json<ListExternalLocationsResponse>, UcError> {
     // A non-positive max_results means "unspecified", not "an empty page". It
@@ -89,8 +96,18 @@ pub async fn list(
         .min(1000);
     let (rows, next_token) =
         external_location::list(&state.pool, params.page_token.as_deref(), max).await?;
+    let viewer = if upstream::enforced(&state) {
+        Some(get_user(&state, &claims).await?.id)
+    } else {
+        None
+    };
     let mut external_locations = Vec::with_capacity(rows.len());
     for r in rows {
+        if let Some(user) = viewer {
+            if !upstream::allows(&state, user, Check::Location(r.id)).await? {
+                continue;
+            }
+        }
         let cred_name = credential::get_by_id(&state.pool, r.credential_id)
             .await
             .map(|c| c.name)
@@ -103,11 +120,18 @@ pub async fn list(
     }))
 }
 
+/// Open to every caller under the cascade model; under the upstream model,
+/// its LIST_AND_GET expression.
 pub async fn get(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path(name): Path<String>,
 ) -> Result<Json<ExternalLocationInfo>, UcError> {
     let row = external_location::get_by_name(&state.pool, &name).await?;
+    if upstream::enforced(&state) {
+        let user = get_user(&state, &claims).await?;
+        upstream::require(&state, user.id, Check::Location(row.id)).await?;
+    }
     let cred = credential::get_by_id(&state.pool, row.credential_id).await?;
     Ok(Json(named(&state, to_ext_loc_info(row, &cred.name)).await?))
 }
