@@ -28,6 +28,7 @@ pub async fn get_table_credentials(
         credential_json: None,
         role_arn: None,
         external_id: None,
+        version_id: None,
     };
     let creds = state.credential_vendor.vend(&ctx).await?;
     let storage_creds = if let Some(aws) = creds.aws_temp_credentials {
@@ -66,6 +67,7 @@ pub async fn get_staging_credentials(
         credential_json: None,
         role_arn: None,
         external_id: None,
+        version_id: None,
     };
     let creds = state.credential_vendor.vend(&ctx).await?;
     let storage_creds = if let Some(aws) = creds.aws_temp_credentials {
@@ -107,6 +109,7 @@ pub async fn get_path_credentials(
         credential_json: None,
         role_arn: None,
         external_id: None,
+        version_id: None,
     };
     let creds = state.credential_vendor.vend(&ctx).await?;
     let storage_creds = if let Some(aws) = creds.aws_temp_credentials {
