@@ -126,6 +126,10 @@ pub enum Check<'a> {
     /// model creates, CREATE_STAGING_TABLE): usage on it and above it, and
     /// one of `privileges` on it.
     Create(Place, &'a [Privilege]),
+    /// Rename it, the half of upstream's update expressions a rename adds: a
+    /// schema's OWNER with USE_CATALOG, or what creating it in its parent
+    /// needs (one of `create`). A catalog asks nothing more.
+    Rename(Place, &'a [Privilege]),
     /// Use its data (VEND_TABLE_CREDENTIAL, VEND_VOLUME_CREDENTIAL, the path
     /// and model version credentials, commits): usage above it, and each of
     /// `privileges` on it. OWNER of a level above is not enough.
@@ -152,7 +156,11 @@ impl Check<'_> {
     /// The securable the action is on.
     pub fn id(self) -> Uuid {
         match self {
-            Self::Read(p, _) | Self::Manage(p) | Self::Create(p, _) | Self::Data(p, _) => p.id(),
+            Self::Read(p, _)
+            | Self::Manage(p)
+            | Self::Create(p, _)
+            | Self::Rename(p, _)
+            | Self::Data(p, _) => p.id(),
             Self::Usage(p) => p.id(),
             Self::Location(id) => id,
         }
@@ -172,6 +180,10 @@ impl Check<'_> {
             Self::Read(_, read) => format!("OWNER, MANAGE or {}, {BELOW},", read.as_casbin_str()),
             Self::Manage(_) => format!("OWNER or MANAGE, {BELOW},"),
             Self::Create(_, ps) => format!("{} and USE_CATALOG/USE_SCHEMA", names(ps, " or ")),
+            Self::Rename(_, ps) => format!(
+                "to rename: {} and USE_CATALOG/USE_SCHEMA on its parent (or, for a schema, OWNER of it with USE_CATALOG)",
+                names(ps, " or ")
+            ),
             Self::Data(_, ps) => format!("{} on the object itself, {ABOVE},", names(ps, " and ")),
             Self::Usage(_) => "USE_CATALOG/USE_SCHEMA on its catalog and schema".into(),
             Self::Location(_) => format!("one of {}", names(LOCATION_VIEWERS, ", ")),
@@ -188,9 +200,20 @@ pub async fn allows(state: &AppState, user: Uuid, check: Check<'_>) -> Result<bo
             .await?
             || held_with_usage(state, user, place, Some(read.clone())).await?),
         Check::Manage(place) => held_with_usage(state, user, place, None).await,
-        Check::Create(place, privileges) => Ok(usage_above(state, user, place).await?
-            && auth.authorize(user, place.id(), place.usage()).await?
-            && auth.authorize_any(user, place.id(), privileges).await?),
+        Check::Create(place, privileges) => creates(state, user, place, privileges).await,
+        Check::Rename(place, create) => match place {
+            Place::Catalog(_) => Ok(true),
+            // As upstream: the schema's owner, with USE_CATALOG; or what
+            // creating a schema in the catalog needs.
+            Place::Schema { catalog, schema } => {
+                Ok((auth.authorize(user, catalog, Privilege::UseCatalog).await?
+                    && auth.authorize(user, schema, Privilege::Owner).await?)
+                    || creates(state, user, Place::Catalog(catalog), create).await?)
+            }
+            Place::Object {
+                catalog, schema, ..
+            } => creates(state, user, Place::Schema { catalog, schema }, create).await,
+        },
         Check::Data(place, privileges) => {
             if !usage_above(state, user, place).await? {
                 return Ok(false);
@@ -208,6 +231,20 @@ pub async fn allows(state: &AppState, user: Uuid, check: Check<'_>) -> Result<bo
             .await?
             || auth.authorize_any(user, id, LOCATION_VIEWERS).await?),
     }
+}
+
+/// [`Check::Create`]: usage above `place` and on it, and one of `privileges`
+/// on it.
+async fn creates(
+    state: &AppState,
+    user: Uuid,
+    place: Place,
+    privileges: &[Privilege],
+) -> Result<bool, UcError> {
+    let auth = &state.authorizer;
+    Ok(usage_above(state, user, place).await?
+        && auth.authorize(user, place.id(), place.usage()).await?
+        && auth.authorize_any(user, place.id(), privileges).await?)
 }
 
 /// Under the upstream model, require `check` of `user`; nothing under the
@@ -307,30 +344,7 @@ pub async fn require_update(
     if !update.renames {
         return Ok(());
     }
-    match place {
-        Place::Catalog(_) => Ok(()),
-        // As upstream: the schema's owner, with USE_CATALOG; or what creating
-        // a schema in the catalog needs.
-        Place::Schema { catalog, schema } => {
-            let auth = &state.authorizer;
-            if auth.authorize(user, catalog, Privilege::UseCatalog).await?
-                && auth.authorize(user, schema, Privilege::Owner).await?
-            {
-                return Ok(());
-            }
-            require(state, user, Check::Create(Place::Catalog(catalog), create)).await
-        }
-        Place::Object {
-            catalog, schema, ..
-        } => {
-            require(
-                state,
-                user,
-                Check::Create(Place::Schema { catalog, schema }, create),
-            )
-            .await
-        }
-    }
+    require(state, user, Check::Rename(place, create)).await
 }
 
 /// OWNER or MANAGE (or `read` on the securable itself) held at some level,

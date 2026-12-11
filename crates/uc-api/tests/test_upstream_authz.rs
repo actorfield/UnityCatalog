@@ -740,6 +740,94 @@ async fn changing_a_file_objects_grants_needs_usage_under_upstream() {
     }
 }
 
+/// `renamer` owns `c.s.<name>` with usage, and no create privilege on c.s:
+/// whether renaming it is allowed under `model` (a fresh app each time, as a
+/// rename changes the name).
+async fn renames(model: AuthzModel, path: &str, name: &str, create: Option<Privilege>) -> bool {
+    let rbac = setup(model).await;
+    grant(
+        &rbac,
+        "renamer",
+        path,
+        &format!("c.s.{name}"),
+        Privilege::Owner,
+    )
+    .await;
+    rbac.grant_usage("renamer", "c", "s").await;
+    if let Some(p) = create {
+        grant(&rbac, "renamer", "schema", "c.s", p).await;
+    }
+    let uri = format!("{UC}/{path}/c.s.{name}");
+    let (s, b) = rbac
+        .call(
+            "renamer",
+            "PATCH",
+            &uri,
+            Some(json!({"new_name": format!("{name}2")})),
+        )
+        .await;
+    assert!(s == StatusCode::OK || s == StatusCode::FORBIDDEN, "{s} {b}");
+    s == StatusCode::OK
+}
+
+#[tokio::test]
+async fn the_check_reports_renames_as_the_handlers_answer_them() {
+    for (path, name, kind, create) in [
+        ("volumes", "v", "VOLUME", Privilege::CreateVolume),
+        ("models", "m", "REGISTERED_MODEL", Privilege::CreateModel),
+    ] {
+        let loses = renames(AuthzModel::Cascade, path, name, None).await
+            && !renames(AuthzModel::Upstream, path, name, None).await;
+        assert!(loses, "{kind}: the handlers changed");
+        let lost = format!("{kind} c.s.{name} RENAME");
+        let rbac = setup(AuthzModel::Cascade).await;
+        grant(
+            &rbac,
+            "renamer",
+            path,
+            &format!("c.s.{name}"),
+            Privilege::Owner,
+        )
+        .await;
+        rbac.grant_usage("renamer", "c", "s").await;
+        let reported = losses(&check(&rbac).await, "renamer");
+        assert!(reported.contains(&lost), "{reported:?}");
+        // With the create privilege the upstream model renames too, and the
+        // check is quiet.
+        assert!(
+            renames(AuthzModel::Upstream, path, name, Some(create.clone())).await,
+            "{kind}"
+        );
+        grant(&rbac, "renamer", "schema", "c.s", create).await;
+        assert!(!losses(&check(&rbac).await, "renamer").contains(&lost));
+    }
+}
+
+#[tokio::test]
+async fn the_check_reports_version_management_a_parent_owner_loses() {
+    // The schema's owner, with usage and its own data privileges on `t`,
+    // keeps reading and writing it under upstream but not managing versions.
+    let rbac = setup(AuthzModel::Cascade).await;
+    rbac.grant_usage(SCHEMA_OWNER, "c", "s").await;
+    grant(&rbac, SCHEMA_OWNER, "tables", "c.s.t", Privilege::Select).await;
+    grant(&rbac, SCHEMA_OWNER, "tables", "c.s.t", Privilege::Modify).await;
+    let reported = losses(&check(&rbac).await, SCHEMA_OWNER);
+    assert!(
+        reported.contains(&"TABLE c.s.t MANAGE_VERSIONS".to_string()),
+        "{reported:?}"
+    );
+    assert!(
+        !reported
+            .iter()
+            .any(|l| l.starts_with("TABLE c.s.t ") && l.ends_with("_DATA")),
+        "{reported:?}"
+    );
+    // OWNER of the table itself keeps it.
+    grant(&rbac, SCHEMA_OWNER, "tables", "c.s.t", Privilege::Owner).await;
+    assert!(!losses(&check(&rbac).await, SCHEMA_OWNER)
+        .contains(&"TABLE c.s.t MANAGE_VERSIONS".to_string()));
+}
+
 #[tokio::test]
 async fn the_check_is_for_a_metastore_admin() {
     let rbac = setup(AuthzModel::Cascade).await;
