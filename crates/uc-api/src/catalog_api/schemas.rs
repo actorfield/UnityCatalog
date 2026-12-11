@@ -1,5 +1,6 @@
 use crate::catalog_api::helpers::*;
 use crate::catalog_api::locations::{authorize_location, claim, LocationUse};
+use crate::catalog_api::upstream::{self, Check, Place, UpdateRequest};
 use crate::state::AppState;
 use axum::{
     extract::{Path, Query, State},
@@ -30,6 +31,8 @@ pub async fn create(
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
         require(&state, user.id, catalog.id, Privilege::CreateSchema).await?;
+        let check = Check::Create(Place::Catalog(catalog.id), &[Privilege::CreateSchema]);
+        upstream::require(&state, user.id, check).await?;
     }
     validate_sql_name(&req.name)?;
     if let Some(ref root) = req.storage_root {
@@ -98,7 +101,7 @@ pub async fn list(
         filter_visible(
             &state,
             principal,
-            rows.iter().map(|r| (r.id, ())).collect(),
+            rows.iter().map(Place::schema).collect(),
             Privilege::UseSchema,
         )
         .await?
@@ -121,12 +124,20 @@ pub async fn list(
     }))
 }
 
+/// Open to every caller under the cascade model; under the upstream model,
+/// GET_SCHEMA.
 pub async fn get(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path(full_name): Path<String>,
 ) -> Result<Json<SchemaInfo>, UcError> {
     let (cat, sch) = split2(&full_name)?;
     let row = schema::get_by_full_name(&state.pool, cat, sch).await?;
+    if upstream::enforced(&state) {
+        let user = get_user(&state, &claims).await?;
+        let check = Check::Read(Place::schema(&row), &Privilege::UseSchema);
+        upstream::require(&state, user.id, check).await?;
+    }
     let props = property::get_for_entity(&state.pool, row.id, "schema")
         .await
         .ok();
@@ -146,6 +157,15 @@ pub async fn update(
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
         require(&state, user.id, existing.id, Privilege::Owner).await?;
+        let place = Place::schema(&existing);
+        upstream::require_update(
+            &state,
+            user.id,
+            place,
+            req.update(),
+            &[Privilege::CreateSchema],
+        )
+        .await?;
     }
     let now = chrono::Utc::now().timestamp_millis();
     let transfer = check_owner_transfer(
@@ -198,6 +218,7 @@ pub async fn delete(
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
         require(&state, user.id, existing.id, Privilege::Owner).await?;
+        upstream::require(&state, user.id, Check::Manage(Place::schema(&existing))).await?;
     }
 
     let force = params.force.unwrap_or(false);

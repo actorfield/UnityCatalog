@@ -1,4 +1,5 @@
 use crate::catalog_api::locations::{authorize_location, claim, LocationUse};
+use crate::catalog_api::upstream::{self, Check, Place};
 use crate::{catalog_api::helpers::*, state::AppState};
 use axum::{
     extract::{Path, Query, State},
@@ -37,6 +38,8 @@ pub async fn create(
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
         require(&state, user.id, schema.id, Privilege::CreateTable).await?;
+        let check = Check::Create(Place::schema(&schema), &[Privilege::CreateTable]);
+        upstream::require(&state, user.id, check).await?;
     }
 
     validate_sql_name(&req.name)?;
@@ -203,7 +206,7 @@ pub async fn list(
         filter_visible(
             &state,
             principal,
-            rows.iter().map(|r| (r.id, ())).collect(),
+            rows.iter().map(|r| Place::object(&schema, r.id)).collect(),
             Privilege::Select,
         )
         .await?
@@ -243,7 +246,13 @@ pub async fn get(
     let (cat, sch, tbl) = split3(&full_name)?;
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let row = table::get_by_schema_and_name(&state.pool, schema.id, tbl).await?;
-    require_view(&state, &claims, row.id, Privilege::Select).await?;
+    require_view(
+        &state,
+        &claims,
+        Place::object(&schema, row.id),
+        Privilege::Select,
+    )
+    .await?;
     let columns = table::get_columns(&state.pool, row.id).await.ok();
     let props = property::get_for_entity(&state.pool, row.id, "table")
         .await
@@ -270,6 +279,8 @@ pub async fn delete(
             &[Privilege::Owner, Privilege::Manage],
         )
         .await?;
+        let place = Place::object(&schema, row.id);
+        upstream::require(&state, user.id, Check::Manage(place)).await?;
     }
     table::delete_columns(&state.pool, row.id).await?;
     property::delete_for_entity(&state.pool, row.id, "table").await?;

@@ -1,4 +1,5 @@
 use crate::catalog_api::locations::{authorize_location, claim, LocationUse};
+use crate::catalog_api::upstream::{self, Check, Place, UpdateRequest};
 use crate::{catalog_api::helpers::*, state::AppState};
 use axum::{
     extract::{Path, Query, State},
@@ -37,6 +38,8 @@ pub async fn create(
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
         require(&state, user.id, schema.id, Privilege::CreateVolume).await?;
+        let check = Check::Create(Place::schema(&schema), &[Privilege::CreateVolume]);
+        upstream::require(&state, user.id, check).await?;
     }
     validate_sql_name(&req.name)?;
     let limits = &state.limits;
@@ -128,7 +131,7 @@ pub async fn list(
         filter_visible(
             &state,
             principal,
-            rows.iter().map(|r| (r.id, ())).collect(),
+            rows.iter().map(|r| Place::object(&schema, r.id)).collect(),
             Privilege::ReadVolume,
         )
         .await?
@@ -159,7 +162,13 @@ pub async fn get(
     let (cat, sch, vol) = split3(&full_name)?;
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let row = volume::get_by_schema_and_name(&state.pool, schema.id, vol).await?;
-    require_view(&state, &claims, row.id, Privilege::ReadVolume).await?;
+    require_view(
+        &state,
+        &claims,
+        Place::object(&schema, row.id),
+        Privilege::ReadVolume,
+    )
+    .await?;
     let props = property::get_for_entity(&state.pool, row.id, "volume")
         .await
         .ok();
@@ -184,6 +193,14 @@ pub async fn update(
             user.id,
             existing.id,
             &[Privilege::Owner, Privilege::Manage],
+        )
+        .await?;
+        upstream::require_update(
+            &state,
+            user.id,
+            Place::object(&schema, existing.id),
+            req.update(),
+            &[Privilege::CreateVolume],
         )
         .await?;
     }
@@ -238,6 +255,8 @@ pub async fn delete(
             &[Privilege::Owner, Privilege::Manage],
         )
         .await?;
+        let place = Place::object(&schema, existing.id);
+        upstream::require(&state, user.id, Check::Manage(place)).await?;
     }
     property::delete_for_entity(&state.pool, existing.id, "volume").await?;
     // Its file objects go in the same commit; then their grants and links.

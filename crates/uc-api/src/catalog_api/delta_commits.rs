@@ -12,6 +12,7 @@
 use crate::catalog_api::{
     helpers::{now_ms, require_caller},
     tables::column_rows,
+    upstream::{self, Check, Place},
 };
 use crate::state::AppState;
 use axum::{body::Bytes, extract::State, Extension, Json};
@@ -118,7 +119,9 @@ pub async fn get_commits(
         ));
     }
     let t = get_table(&state, &req.table_id).await?;
-    require_caller(&state, &claims, t.id, &[Privilege::Select]).await?;
+    let place = Place::of_object(&state, t.schema_id, t.id).await?;
+    let read = Check::Data(place, upstream::TABLE_READERS);
+    require_caller(&state, &claims, &[Privilege::Select], read).await?;
     managed_delta_location(&t)?;
 
     let Some(log) = read_log(&state, t.id).await? else {
@@ -275,9 +278,12 @@ pub async fn commit(
 ) -> Result<Json<serde_json::Value>, UcError> {
     validate(&req)?;
     let t = get_table(&state, &req.table_id).await?;
-    // As upstream: SELECT and MODIFY (OWNER implies both).
-    require_caller(&state, &claims, t.id, &[Privilege::Select]).await?;
-    require_caller(&state, &claims, t.id, &[Privilege::Modify]).await?;
+    // As upstream: SELECT and MODIFY (OWNER implies both); upstream's
+    // UPDATE_TABLE asks both of the table itself.
+    let place = Place::of_object(&state, t.schema_id, t.id).await?;
+    let write = Check::Data(place, upstream::TABLE_WRITERS);
+    require_caller(&state, &claims, &[Privilege::Select], Check::Usage(place)).await?;
+    require_caller(&state, &claims, &[Privilege::Modify], write).await?;
     let location = managed_delta_location(&t)?;
     if !same_location(&req.table_uri, location) {
         return Err(UcError::invalid_argument(format!(

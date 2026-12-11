@@ -267,6 +267,7 @@ pub struct RbacApp {
     pub metastore_id: uuid::Uuid,
     /// Records every credential request that passed authorization.
     pub vendor: Arc<CloudCredentialVendor>,
+    pub model: AuthzModel,
 }
 
 const RBAC_SECRET: &[u8] = b"rbac-test-secret-at-least-32-bytes!!";
@@ -334,6 +335,7 @@ impl RbacApp {
             authorizer,
             metastore_id: metastore.id,
             vendor,
+            model,
         }
     }
 
@@ -357,6 +359,36 @@ impl RbacApp {
         body: Option<Value>,
     ) -> (StatusCode, Value) {
         send_bearer(&self.app, method, uri, &Self::token(sub), body).await
+    }
+
+    /// Whether the app runs the upstream model, for an expectation that
+    /// differs between the models.
+    pub fn upstream(&self) -> bool {
+        self.model == AuthzModel::Upstream
+    }
+
+    /// Grant `sub` USE_CATALOG on `catalog` and USE_SCHEMA on
+    /// `catalog.schema`: what the upstream model asks above any privilege on
+    /// an object inside them, and what a deployment grants before switching.
+    pub async fn grant_usage(&self, sub: &str, catalog: &str, schema: &str) {
+        use uc_auth::Authorizer;
+        let user = self.user_id(sub).await;
+        let c = uc_db::repos::catalog::get_by_name(&self.pool, catalog)
+            .await
+            .expect("catalog");
+        let s = uc_db::repos::schema::get_by_full_name(&self.pool, catalog, schema)
+            .await
+            .expect("schema");
+        let grants = [
+            (c.id, uc_types::Privilege::UseCatalog),
+            (s.id, uc_types::Privilege::UseSchema),
+        ];
+        for (id, privilege) in grants {
+            self.authorizer
+                .grant(user, id, privilege)
+                .await
+                .expect("grant usage");
+        }
     }
 
     /// The user row for `sub`, provisioning it if it has not called yet.

@@ -1,3 +1,4 @@
+use super::upstream::{self, Check, Place};
 use crate::state::AppState;
 use uc_auth::{AuthzModel, UcClaims};
 use uc_db::repos::{group, user};
@@ -123,17 +124,20 @@ pub fn view_privileges(read: Privilege) -> [Privilege; 2] {
 /// Authorize the caller to read one object's metadata. A denial is 403
 /// PERMISSION_DENIED, as upstream, not 404: clients such as Spark's connector
 /// read 404 as "no such table" and would then try to create it.
+///
+/// Under the upstream model, also upstream's get expression for it.
 pub async fn require_view(
     state: &AppState,
     claims: &UcClaims,
-    resource: Uuid,
+    place: Place,
     read: Privilege,
 ) -> Result<(), UcError> {
     if !state.auth_enabled {
         return Ok(());
     }
     let user = get_user(state, claims).await?;
-    require_any(state, user.id, resource, &view_privileges(read)).await
+    require_any(state, user.id, place.id(), &view_privileges(read.clone())).await?;
+    upstream::require(state, user.id, Check::Read(place, &read)).await
 }
 
 /// Forget a deleted table, volume or function in the policy store: every
@@ -382,25 +386,28 @@ impl OwnerTransfer {
 }
 
 /// With authorization on, require the caller to hold one of `privileges` on
-/// `resource`, directly or through the hierarchy. A denial is 403.
+/// `check`'s securable, directly or through the hierarchy; and under the
+/// upstream model, `check`, upstream's expression for the action. A denial is
+/// 403.
 pub async fn require_caller(
     state: &AppState,
     claims: &UcClaims,
-    resource: Uuid,
     privileges: &[Privilege],
+    check: Check<'_>,
 ) -> Result<(), UcError> {
     if !state.auth_enabled {
         return Ok(());
     }
     let user = get_user(state, claims).await?;
-    if holds_any(state, user.id, resource, privileges).await? {
-        return Ok(());
+    let resource = check.id();
+    if !holds_any(state, user.id, resource, privileges).await? {
+        let names: Vec<&str> = privileges.iter().map(Privilege::as_casbin_str).collect();
+        return Err(UcError::permission_denied(format!(
+            "{} required on {resource}",
+            names.join(" or ")
+        )));
     }
-    let names: Vec<&str> = privileges.iter().map(Privilege::as_casbin_str).collect();
-    Err(UcError::permission_denied(format!(
-        "{} required on {resource}",
-        names.join(" or ")
-    )))
+    upstream::require(state, user.id, check).await
 }
 
 /// With authorization on, require the caller to be a metastore admin (OWNER
@@ -559,25 +566,37 @@ pub fn validate_sql_name(name: &str) -> Result<(), UcError> {
 /// When auth is disabled, all resources are visible.
 /// Fix for issue #1105: schema/table/volume/function/model owners couldn't see
 /// their own resources in list responses because listing didn't check RBAC.
+///
+/// Under the upstream model, a securable is listed only if upstream would let
+/// the caller get it, as upstream filters its lists.
 pub async fn filter_visible(
     state: &AppState,
     principal: Option<Uuid>,
-    resource_ids: Vec<(Uuid, impl Send)>,
+    places: Vec<Place>,
     view_priv: Privilege,
 ) -> Result<Vec<Uuid>, UcError> {
     if !state.auth_enabled {
-        return Ok(resource_ids.into_iter().map(|(id, _)| id).collect());
+        return Ok(places.into_iter().map(Place::id).collect());
     }
     let principal = match principal {
         Some(p) => p,
         None => return Ok(vec![]),
     };
     let mut visible = Vec::new();
-    for (id, _) in resource_ids {
+    for place in places {
         // OWNER is implied by the privilege hierarchy, so the view privilege
         // (e.g. SELECT / READ_VOLUME) or MANAGE is enough to make it visible.
-        if holds_any(state, principal, id, &view_privileges(view_priv.clone())).await? {
-            visible.push(id);
+        if holds_any(
+            state,
+            principal,
+            place.id(),
+            &view_privileges(view_priv.clone()),
+        )
+        .await?
+            && (!upstream::enforced(state)
+                || upstream::allows(state, principal, Check::Read(place, &view_priv)).await?)
+        {
+            visible.push(place.id());
         }
     }
     Ok(visible)

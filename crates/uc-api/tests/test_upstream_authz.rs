@@ -1,0 +1,505 @@
+// Tests panic on purpose: unwrap/expect/indexing are the idiom for
+// asserting, and a failed assertion should abort the test.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+//! The upstream model's checks (actorfield/UnityCatalog#21), each action under
+//! both models: under the cascade model it answers as before; under the
+//! upstream model a privilege inside a catalog needs usage above it, OWNER
+//! counts on its own object only, and credentials need a privilege on the
+//! object itself.
+
+mod common;
+use axum::http::StatusCode;
+use common::*;
+use serde_json::{json, Value};
+use uc_auth::Authorizer;
+use uc_types::Privilege;
+
+const MODELS: [AuthzModel; 2] = [AuthzModel::Cascade, AuthzModel::Upstream];
+
+/// Holds what each test grants on an object.
+const USER: &str = "user";
+/// OWNER of catalog `c`, nothing else.
+const CAT_OWNER: &str = "cat-owner";
+/// MANAGE on catalog `c`, nothing else.
+const CAT_MANAGER: &str = "cat-manager";
+/// OWNER of schema `c.s`, nothing else.
+const SCHEMA_OWNER: &str = "schema-owner";
+
+/// The admin's objects in schema `c.s`: (API path, full name, the privilege
+/// that reads it).
+const OBJECTS: [(&str, &str, Privilege); 4] = [
+    ("tables", "c.s.t", Privilege::Select),
+    ("volumes", "c.s.v", Privilege::ReadVolume),
+    ("functions", "c.s.f", Privilege::Execute),
+    ("models", "c.s.m", Privilege::Execute),
+];
+
+fn ok((s, b): (StatusCode, Value)) -> Value {
+    assert!(s.is_success(), "{s} {b}");
+    b
+}
+
+/// Authorization passed: tests have no STS, so an authorized credential
+/// request ends exactly here.
+fn vended(r: &(StatusCode, Value)) -> bool {
+    if r.0 == StatusCode::NOT_IMPLEMENTED
+        && r.1["message"] == "AWS credential vending not configured"
+    {
+        return true;
+    }
+    assert_eq!(r.0, StatusCode::FORBIDDEN, "{}", r.1);
+    false
+}
+
+/// Credential and external location over the bucket, catalog `c` rooted in
+/// it, schema `c.s`, and in it the admin's managed table `t`, managed volume
+/// `v`, function `f` and model `m` (one version); with the grants above.
+async fn setup(model: AuthzModel) -> RbacApp {
+    let rbac = RbacApp::with_model(model).await;
+    let admin = |method: &'static str, path: &str, body: Value| {
+        let rbac = &rbac;
+        let path = format!("{UC}/{path}");
+        async move { ok(rbac.call(ADMIN, method, &path, Some(body)).await) }
+    };
+    admin(
+        "POST",
+        "credentials",
+        json!({"name": "cred", "purpose": "AWS_IAM_ROLE",
+               "aws_iam_role": {"role_arn": "arn:aws:iam::1:role/r"}}),
+    )
+    .await;
+    admin(
+        "POST",
+        "external-locations",
+        json!({"name": "root", "url": "s3://bkt/", "credential_name": "cred"}),
+    )
+    .await;
+    admin(
+        "POST",
+        "catalogs",
+        json!({"name": "c", "storage_root": "s3://bkt/c/"}),
+    )
+    .await;
+    admin("POST", "schemas", json!({"name": "s", "catalog_name": "c"})).await;
+    admin(
+        "POST",
+        "tables",
+        json!({"name": "t", "catalog_name": "c", "schema_name": "s",
+               "table_type": "MANAGED", "data_source_format": "DELTA", "columns": []}),
+    )
+    .await;
+    admin(
+        "POST",
+        "volumes",
+        json!({"name": "v", "catalog_name": "c", "schema_name": "s", "volume_type": "MANAGED"}),
+    )
+    .await;
+    admin(
+        "POST",
+        "functions",
+        json!({"function_info": {
+            "name": "f", "catalog_name": "c", "schema_name": "s",
+            "data_type": "INT", "full_data_type": "INT",
+            "routine_body": "SQL", "routine_definition": "1",
+            "parameter_style": "S", "is_deterministic": true,
+            "sql_data_access": "NO_SQL", "is_null_call": false,
+            "security_type": "DEFINER", "specific_name": "f",
+            "input_params": {"parameters": []}
+        }}),
+    )
+    .await;
+    admin(
+        "POST",
+        "models",
+        json!({"name": "m", "catalog_name": "c", "schema_name": "s"}),
+    )
+    .await;
+    admin(
+        "POST",
+        "models/versions",
+        json!({"model_name": "m", "catalog_name": "c", "schema_name": "s",
+               "source": "s3://bkt/runs/1"}),
+    )
+    .await;
+    grant(&rbac, CAT_OWNER, "catalog", "c", Privilege::Owner).await;
+    grant(&rbac, CAT_MANAGER, "catalog", "c", Privilege::Manage).await;
+    grant(&rbac, SCHEMA_OWNER, "schema", "c.s", Privilege::Owner).await;
+    rbac
+}
+
+/// The id of a securable by type and full name.
+async fn id_of(rbac: &RbacApp, securable: &str, full_name: &str) -> uuid::Uuid {
+    use uc_db::repos::{catalog, function, model, schema, table, volume};
+    let pool = &rbac.pool;
+    if securable == "catalog" {
+        return catalog::get_by_name(pool, full_name).await.unwrap().id;
+    }
+    let mut parts = full_name.split('.');
+    let (c, s) = (parts.next().unwrap(), parts.next().unwrap());
+    let schema = schema::get_by_full_name(pool, c, s).await.unwrap();
+    let Some(name) = parts.next() else {
+        return schema.id;
+    };
+    match securable {
+        "tables" => {
+            table::get_by_schema_and_name(pool, schema.id, name)
+                .await
+                .unwrap()
+                .id
+        }
+        "volumes" => {
+            volume::get_by_schema_and_name(pool, schema.id, name)
+                .await
+                .unwrap()
+                .id
+        }
+        "functions" => {
+            function::get_by_schema_and_name(pool, schema.id, name)
+                .await
+                .unwrap()
+                .id
+        }
+        _ => {
+            model::get_model_by_schema_and_name(pool, schema.id, name)
+                .await
+                .unwrap()
+                .id
+        }
+    }
+}
+
+async fn grant(rbac: &RbacApp, sub: &str, securable: &str, full_name: &str, p: Privilege) {
+    let id = id_of(rbac, securable, full_name).await;
+    let user = rbac.user_id(sub).await;
+    rbac.authorizer.grant(user, id, p).await.unwrap();
+}
+
+async fn get(rbac: &RbacApp, sub: &str, path: &str) -> (StatusCode, Value) {
+    rbac.call(sub, "GET", &format!("{UC}/{path}"), None).await
+}
+
+/// Whether `sub` sees `name` in the list at `path`, under `key`.
+async fn listed(rbac: &RbacApp, sub: &str, path: &str, key: &str, name: &str) -> bool {
+    let b = ok(get(rbac, sub, path).await);
+    b[key]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o["name"] == json!(name))
+}
+
+fn list_key(path: &str) -> &'static str {
+    match path {
+        "tables" => "tables",
+        "volumes" => "volumes",
+        "functions" => "functions",
+        _ => "registered_models",
+    }
+}
+
+const IN_SCHEMA: &str = "catalog_name=c&schema_name=s";
+
+// ── Get and list ─────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_read_privilege_needs_usage_above_it() {
+    for model in MODELS {
+        let rbac = setup(model).await;
+        for (path, name, read) in OBJECTS {
+            grant(&rbac, USER, path, name, read).await;
+        }
+        let short = |name: &str| name.rsplit('.').next().unwrap().to_string();
+        for (path, name, _) in OBJECTS {
+            let (s, b) = get(&rbac, USER, &format!("{path}/{name}")).await;
+            let seen = listed(
+                &rbac,
+                USER,
+                &format!("{path}?{IN_SCHEMA}"),
+                list_key(path),
+                &short(name),
+            )
+            .await;
+            if rbac.upstream() {
+                assert_eq!(s, StatusCode::FORBIDDEN, "{model:?} {name}: {b}");
+                assert!(!seen, "{model:?} {name} listed");
+            } else {
+                assert_eq!(s, StatusCode::OK, "{model:?} {name}: {b}");
+                assert!(seen, "{model:?} {name} not listed");
+            }
+        }
+        rbac.grant_usage(USER, "c", "s").await;
+        for (path, name, _) in OBJECTS {
+            ok(get(&rbac, USER, &format!("{path}/{name}")).await);
+            assert!(
+                listed(
+                    &rbac,
+                    USER,
+                    &format!("{path}?{IN_SCHEMA}"),
+                    list_key(path),
+                    &short(name)
+                )
+                .await
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_or_manage_higher_up_needs_usage_only_between() {
+    for model in MODELS {
+        let rbac = setup(model).await;
+        for (path, name, _) in OBJECTS {
+            // On the catalog: no usage needed. (This server's own check
+            // for a model asks EXECUTE, which MANAGE isn't.)
+            ok(get(&rbac, CAT_OWNER, &format!("{path}/{name}")).await);
+            if path != "models" {
+                ok(get(&rbac, CAT_MANAGER, &format!("{path}/{name}")).await);
+            }
+            // On the schema: USE_CATALOG needed under the upstream model.
+            let (s, b) = get(&rbac, SCHEMA_OWNER, &format!("{path}/{name}")).await;
+            let want = if rbac.upstream() {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(s, want, "{model:?} {name}: {b}");
+        }
+        grant(&rbac, SCHEMA_OWNER, "catalog", "c", Privilege::UseCatalog).await;
+        for (path, name, _) in OBJECTS {
+            ok(get(&rbac, SCHEMA_OWNER, &format!("{path}/{name}")).await);
+        }
+    }
+}
+
+#[tokio::test]
+async fn catalogs_and_schemas_are_seen_with_usage() {
+    for model in MODELS {
+        let rbac = setup(model).await;
+        let catalog = get(&rbac, USER, "catalogs/c").await;
+        let schema = get(&rbac, USER, "schemas/c.s").await;
+        let in_list = listed(&rbac, USER, "catalogs", "catalogs", "c").await;
+        if rbac.upstream() {
+            assert_eq!(catalog.0, StatusCode::FORBIDDEN, "{}", catalog.1);
+            assert_eq!(schema.0, StatusCode::FORBIDDEN, "{}", schema.1);
+            assert!(!in_list);
+        } else {
+            assert_eq!(catalog.0, StatusCode::OK, "{}", catalog.1);
+            assert_eq!(schema.0, StatusCode::OK, "{}", schema.1);
+            assert!(in_list);
+        }
+        // USE_CATALOG shows the catalog; the schema needs USE_SCHEMA too.
+        grant(&rbac, USER, "catalog", "c", Privilege::UseCatalog).await;
+        ok(get(&rbac, USER, "catalogs/c").await);
+        assert!(listed(&rbac, USER, "catalogs", "catalogs", "c").await);
+        let schema = get(&rbac, USER, "schemas/c.s").await;
+        let want = if rbac.upstream() {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(schema.0, want, "{model:?}: {}", schema.1);
+        rbac.grant_usage(USER, "c", "s").await;
+        ok(get(&rbac, USER, "schemas/c.s").await);
+        assert!(listed(&rbac, USER, "schemas?catalog_name=c", "schemas", "s").await);
+    }
+}
+
+// ── Update, delete and create ────────────────────────────────────────────────
+
+#[tokio::test]
+async fn managing_an_object_needs_usage_below_where_management_is_held() {
+    for model in MODELS {
+        // A schema manager without USE_CATALOG deletes under the cascade
+        // model only; with it, under both.
+        for usage in [false, true] {
+            let rbac = setup(model).await;
+            grant(&rbac, "mgr", "schema", "c.s", Privilege::Manage).await;
+            if usage {
+                grant(&rbac, "mgr", "catalog", "c", Privilege::UseCatalog).await;
+            }
+            for (path, name, _) in OBJECTS {
+                let (s, b) = rbac
+                    .call("mgr", "DELETE", &format!("{UC}/{path}/{name}"), None)
+                    .await;
+                let want = if rbac.upstream() && !usage {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::OK
+                };
+                assert_eq!(s, want, "{model:?} usage={usage} {name}: {b}");
+            }
+        }
+        // Catalog MANAGE needs no usage.
+        let rbac = setup(model).await;
+        for (path, name, _) in OBJECTS {
+            ok(rbac
+                .call(CAT_MANAGER, "DELETE", &format!("{UC}/{path}/{name}"), None)
+                .await);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_metastore_admin_may_change_only_the_owner_of_what_it_does_not_manage() {
+    for model in MODELS {
+        let rbac = setup(model).await;
+        rbac.user_id(USER).await;
+        let second = rbac.user_id("second-admin").await;
+        rbac.authorizer
+            .grant(second, rbac.metastore_id, Privilege::Owner)
+            .await
+            .unwrap();
+        let uri = format!("{UC}/volumes/c.s.v");
+        let patch = |body: Value| rbac.call("second-admin", "PATCH", &uri, Some(body));
+        let (s, b) = patch(json!({"comment": "x"})).await;
+        let want = if rbac.upstream() {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(s, want, "{model:?}: {b}");
+        ok(patch(json!({"owner": USER})).await);
+    }
+}
+
+#[tokio::test]
+async fn creating_needs_usage_and_the_create_privilege_on_the_schema() {
+    for model in MODELS {
+        let rbac = setup(model).await;
+        grant(&rbac, USER, "schema", "c.s", Privilege::CreateTable).await;
+        let uri = format!("{UC}/tables");
+        let create = |sub: &'static str, name: &'static str| {
+            rbac.call(
+                sub,
+                "POST",
+                &uri,
+                Some(
+                    json!({"name": name, "catalog_name": "c", "schema_name": "s",
+                            "table_type": "MANAGED", "data_source_format": "DELTA",
+                            "columns": []}),
+                ),
+            )
+        };
+        let (s, b) = create(USER, "a").await;
+        let want = if rbac.upstream() {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(s, want, "{model:?}: {b}");
+        rbac.grant_usage(USER, "c", "s").await;
+        ok(create(USER, "b").await);
+        // The catalog's owner, in a schema it doesn't own, as upstream:
+        // CATALOG OWNER alone is not enough.
+        let (s, b) = create(CAT_OWNER, "c").await;
+        assert_eq!(s, want, "{model:?}: {b}");
+    }
+}
+
+// ── Credentials ──────────────────────────────────────────────────────────────
+
+async fn table_creds(rbac: &RbacApp, sub: &str, op: &str) -> (StatusCode, Value) {
+    let id = id_of(rbac, "tables", "c.s.t").await;
+    rbac.call(
+        sub,
+        "POST",
+        &format!("{UC}/temporary-table-credentials"),
+        Some(json!({"table_id": id, "operation": op})),
+    )
+    .await
+}
+
+async fn volume_creds(rbac: &RbacApp, sub: &str, op: &str) -> (StatusCode, Value) {
+    let id = id_of(rbac, "volumes", "c.s.v").await;
+    rbac.call(
+        sub,
+        "POST",
+        &format!("{UC}/temporary-volume-credentials"),
+        Some(json!({"volume_id": id, "operation": op})),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn credentials_need_a_privilege_on_the_object_itself() {
+    for model in MODELS {
+        let rbac = setup(model).await;
+        rbac.grant_usage(SCHEMA_OWNER, "c", "s").await;
+        // OWNER of the catalog or schema: the object's owner by inheritance
+        // under the cascade model, and nothing on it under the upstream.
+        for sub in [CAT_OWNER, SCHEMA_OWNER] {
+            for op in ["READ", "READ_WRITE"] {
+                let r = table_creds(&rbac, sub, op).await;
+                assert_eq!(vended(&r), !rbac.upstream(), "{model:?} {sub} table {op}");
+            }
+            for op in ["READ_VOLUME", "WRITE_VOLUME"] {
+                let r = volume_creds(&rbac, sub, op).await;
+                assert_eq!(vended(&r), !rbac.upstream(), "{model:?} {sub} volume {op}");
+            }
+        }
+        // The admin created both, so owns them: vended under both.
+        assert!(vended(&table_creds(&rbac, ADMIN, "READ_WRITE").await));
+        assert!(vended(&volume_creds(&rbac, ADMIN, "WRITE_VOLUME").await));
+    }
+}
+
+#[tokio::test]
+async fn credentials_need_usage_and_a_write_needs_select_with_modify() {
+    for model in MODELS {
+        let rbac = setup(model).await;
+        grant(&rbac, USER, "tables", "c.s.t", Privilege::Select).await;
+        grant(&rbac, USER, "volumes", "c.s.v", Privilege::ReadVolume).await;
+        let read = vended(&table_creds(&rbac, USER, "READ").await);
+        let volume = vended(&volume_creds(&rbac, USER, "READ_VOLUME").await);
+        assert_eq!(
+            (read, volume),
+            (!rbac.upstream(), !rbac.upstream()),
+            "{model:?}"
+        );
+        rbac.grant_usage(USER, "c", "s").await;
+        assert!(vended(&table_creds(&rbac, USER, "READ").await));
+        assert!(vended(&volume_creds(&rbac, USER, "READ_VOLUME").await));
+
+        // MODIFY alone writes under the cascade model; upstream asks SELECT
+        // as well, which USER holds.
+        grant(&rbac, "writer", "tables", "c.s.t", Privilege::Modify).await;
+        rbac.grant_usage("writer", "c", "s").await;
+        let r = table_creds(&rbac, "writer", "READ_WRITE").await;
+        assert_eq!(vended(&r), !rbac.upstream(), "{model:?} MODIFY alone");
+        grant(&rbac, USER, "tables", "c.s.t", Privilege::Modify).await;
+        assert!(vended(&table_creds(&rbac, USER, "READ_WRITE").await));
+    }
+}
+
+#[tokio::test]
+async fn path_credentials_follow_the_securable_credentials() {
+    for model in MODELS {
+        let rbac = setup(model).await;
+        let t = ok(get(&rbac, ADMIN, "tables/c.s.t").await);
+        let url = format!("{}/part-0", t["storage_location"].as_str().unwrap());
+        let uri = format!("{UC}/temporary-path-credentials");
+        let path = |sub: &'static str| {
+            rbac.call(
+                sub,
+                "POST",
+                &uri,
+                Some(json!({"url": url, "operation": "PATH_READ"})),
+            )
+        };
+        assert_eq!(
+            vended(&path(CAT_OWNER).await),
+            !rbac.upstream(),
+            "{model:?}"
+        );
+        grant(&rbac, USER, "tables", "c.s.t", Privilege::Select).await;
+        assert_eq!(vended(&path(USER).await), !rbac.upstream(), "{model:?}");
+        rbac.grant_usage(USER, "c", "s").await;
+        assert!(vended(&path(USER).await));
+    }
+}

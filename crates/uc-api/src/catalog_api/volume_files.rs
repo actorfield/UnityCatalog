@@ -6,6 +6,7 @@
 //! covers it.
 
 use crate::catalog_api::locations::validate_location;
+use crate::catalog_api::upstream::{self, Check, Place, VOLUME_WRITERS};
 use crate::{catalog_api::helpers::*, state::AppState};
 use axum::{
     extract::{Path, Query, State},
@@ -38,10 +39,17 @@ pub struct ListParams {
     pub page_token: Option<String>,
 }
 
-async fn volume_by_name(state: &AppState, full_name: &str) -> Result<VolumeRow, UcError> {
+/// The volume, and where it sits for the upstream model's checks.
+///
+/// Upstream has no file objects. Under the upstream model they are treated as
+/// the volume's data: every action on one also needs usage on the volume's
+/// catalog and schema, and registering one what writing the volume needs.
+async fn volume_by_name(state: &AppState, full_name: &str) -> Result<(VolumeRow, Place), UcError> {
     let (cat, sch, vol) = split3(full_name)?;
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
-    volume::get_by_schema_and_name(&state.pool, schema.id, vol).await
+    let volume = volume::get_by_schema_and_name(&state.pool, schema.id, vol).await?;
+    let place = Place::object(&schema, volume.id);
+    Ok((volume, place))
 }
 
 /// A wildcard capture, with the leading `/` some routers include.
@@ -89,14 +97,14 @@ fn to_info(
 async fn existing(
     state: &AppState,
     claims: &UcClaims,
-    volume: &VolumeRow,
+    volume: Place,
     path: &str,
 ) -> Result<VolumeFileRow, UcError> {
-    match volume_file::find(&state.pool, volume.id, path).await? {
+    match volume_file::find(&state.pool, volume.id(), path).await? {
         Some(f) => Ok(f),
         None => {
-            require_view(state, claims, volume.id, Privilege::ReadVolume).await?;
-            volume_file::get(&state.pool, volume.id, path).await
+            require_view(state, claims, volume, Privilege::ReadVolume).await?;
+            volume_file::get(&state.pool, volume.id(), path).await
         }
     }
 }
@@ -109,7 +117,7 @@ pub async fn register(
     Path(volume_name): Path<String>,
     Json(req): Json<RegisterVolumeFileRequest>,
 ) -> Result<Json<VolumeFileInfo>, UcError> {
-    let volume = volume_by_name(&state, &volume_name).await?;
+    let (volume, place) = volume_by_name(&state, &volume_name).await?;
     let user = if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
         if !can_write_volume(&state, user.id, volume.id).await? {
@@ -117,6 +125,7 @@ pub async fn register(
                 "READ_VOLUME and WRITE_VOLUME on the volume are required to register a file",
             ));
         }
+        upstream::require(&state, user.id, Check::Data(place, VOLUME_WRITERS)).await?;
         Some(user)
     } else {
         None
@@ -159,7 +168,7 @@ pub async fn list(
     Path(volume_name): Path<String>,
     Query(params): Query<ListParams>,
 ) -> Result<Json<ListVolumeFilesResponse>, UcError> {
-    let volume = volume_by_name(&state, &volume_name).await?;
+    let (volume, place) = volume_by_name(&state, &volume_name).await?;
     let max = params
         .max_results
         .filter(|n| *n > 0)
@@ -171,6 +180,16 @@ pub async fn list(
         Some(get_user(&state, &claims).await?.id)
     } else {
         None
+    };
+    // Without usage on the volume's catalog and schema, none is listed.
+    let rows = match caller {
+        Some(user)
+            if upstream::enforced(&state)
+                && !upstream::allows(&state, user, Check::Usage(place)).await? =>
+        {
+            Vec::new()
+        }
+        _ => rows,
     };
     let mut files = Vec::with_capacity(rows.len());
     for r in rows {
@@ -193,11 +212,12 @@ pub async fn get(
     Extension(claims): Extension<Arc<UcClaims>>,
     Path((volume_name, path)): Path<(String, String)>,
 ) -> Result<Json<VolumeFileInfo>, UcError> {
-    let volume = volume_by_name(&state, &volume_name).await?;
-    let file = existing(&state, &claims, &volume, key(&path)).await?;
+    let (volume, place) = volume_by_name(&state, &volume_name).await?;
+    let file = existing(&state, &claims, place, key(&path)).await?;
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
         require_any(&state, user.id, file.id, &VIEW).await?;
+        upstream::require(&state, user.id, Check::Usage(place)).await?;
     }
     let info = to_info(file, &volume_name, volume.storage_location.as_deref());
     Ok(Json(named(&state, info).await?))
@@ -211,8 +231,8 @@ pub async fn delete(
     Extension(claims): Extension<Arc<UcClaims>>,
     Path((volume_name, path)): Path<(String, String)>,
 ) -> Result<StatusCode, UcError> {
-    let volume = volume_by_name(&state, &volume_name).await?;
-    let file = existing(&state, &claims, &volume, key(&path)).await?;
+    let (_, place) = volume_by_name(&state, &volume_name).await?;
+    let file = existing(&state, &claims, place, key(&path)).await?;
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
         require_any(
@@ -222,6 +242,7 @@ pub async fn delete(
             &[Privilege::Owner, Privilege::Manage],
         )
         .await?;
+        upstream::require(&state, user.id, Check::Usage(place)).await?;
     }
     volume_file::delete(&state.pool, file.id).await?;
     remove_authorizations(&state, file.id).await?;
@@ -233,6 +254,6 @@ pub async fn resolve_id(state: &AppState, full_name: &str) -> Result<Uuid, UcErr
     let (volume_name, path) = full_name
         .split_once('/')
         .ok_or_else(|| UcError::invalid_argument("expected catalog.schema.volume/path"))?;
-    let volume = volume_by_name(state, volume_name).await?;
+    let (volume, _) = volume_by_name(state, volume_name).await?;
     Ok(volume_file::get(&state.pool, volume.id, path).await?.id)
 }

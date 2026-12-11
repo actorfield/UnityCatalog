@@ -1,3 +1,4 @@
+use crate::catalog_api::upstream::{self, Check, Place, UpdateRequest};
 use crate::{catalog_api::helpers::*, state::AppState};
 use axum::{
     extract::{Path, Query, State},
@@ -20,6 +21,9 @@ use uc_openapi::catalog::{
 use uc_types::Privilege;
 use uuid::Uuid;
 
+/// What creating (or renaming into) a model in a schema accepts upstream.
+const MODEL_CREATORS: &[Privilege] = &[Privilege::CreateModel, Privilege::CreateFunction];
+
 #[derive(serde::Deserialize)]
 pub struct ListModelsParams {
     pub catalog_name: Option<String>,
@@ -37,6 +41,8 @@ pub async fn create_model(
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
         require(&state, user.id, schema.id, Privilege::CreateModel).await?;
+        let check = Check::Create(Place::schema(&schema), MODEL_CREATORS);
+        upstream::require(&state, user.id, check).await?;
     }
     validate_sql_name(&req.name)?;
     let id = Uuid::now_v7();
@@ -125,7 +131,7 @@ pub async fn list_models(
         filter_visible(
             &state,
             principal,
-            rows.iter().map(|r| (r.id, ())).collect(),
+            rows.iter().map(|r| Place::object(&schema, r.id)).collect(),
             Privilege::Execute,
         )
         .await?
@@ -156,7 +162,8 @@ pub async fn get_model(
     let (cat, sch, mdl) = split3(&full_name)?;
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let row = model::get_model_by_schema_and_name(&state.pool, schema.id, mdl).await?;
-    require_caller(&state, &claims, row.id, &[Privilege::Execute]).await?;
+    let read = Check::Read(Place::object(&schema, row.id), &Privilege::Execute);
+    require_caller(&state, &claims, &[Privilege::Execute], read).await?;
     let props = property::get_for_entity(&state.pool, row.id, "registered_model")
         .await
         .ok();
@@ -177,6 +184,14 @@ pub async fn update_model(
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
         require(&state, user.id, existing.id, Privilege::Owner).await?;
+        upstream::require_update(
+            &state,
+            user.id,
+            Place::object(&schema, existing.id),
+            req.update(),
+            MODEL_CREATORS,
+        )
+        .await?;
     }
     let now = now_ms();
     if let Some(ref new_name) = req.new_name {
@@ -235,6 +250,8 @@ pub async fn delete_model(
             &[Privilege::Owner, Privilege::Manage],
         )
         .await?;
+        let place = Place::object(&schema, existing.id);
+        upstream::require(&state, user.id, Check::Manage(place)).await?;
     }
     property::delete_for_entity(&state.pool, existing.id, "registered_model").await?;
     model::delete_model(&state.pool, existing.id).await?;
@@ -251,7 +268,8 @@ pub async fn create_version(
     let model =
         model::get_model_by_schema_and_name(&state.pool, schema.id, &req.model_name).await?;
     // Upstream's CREATE_MODEL_VERSION doesn't exist here yet; the owner may.
-    require_caller(&state, &claims, model.id, &[Privilege::Owner]).await?;
+    let write = Check::Data(Place::object(&schema, model.id), upstream::MODEL_WRITERS);
+    require_caller(&state, &claims, &[Privilege::Owner], write).await?;
     let next_ver = model.max_version_number.unwrap_or(0) + 1;
     let id = Uuid::now_v7();
     let now = now_ms();
@@ -295,7 +313,8 @@ pub async fn list_versions(
     let (cat, sch, mdl) = split3(&full_name)?;
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let model = model::get_model_by_schema_and_name(&state.pool, schema.id, mdl).await?;
-    require_caller(&state, &claims, model.id, &[Privilege::Execute]).await?;
+    let read = Check::Read(Place::object(&schema, model.id), &Privilege::Execute);
+    require_caller(&state, &claims, &[Privilege::Execute], read).await?;
     let rows = model::list_versions(&state.pool, model.id).await?;
     let mut model_versions: Vec<_> = rows
         .into_iter()
@@ -321,7 +340,8 @@ pub async fn get_version(
     let ver: i32 = version
         .parse()
         .map_err(|_| UcError::invalid_argument("version must be an integer"))?;
-    require_caller(&state, &claims, model.id, &[Privilege::Execute]).await?;
+    let read = Check::Read(Place::object(&schema, model.id), &Privilege::Execute);
+    require_caller(&state, &claims, &[Privilege::Execute], read).await?;
     let row = model::get_version(&state.pool, model.id, ver).await?;
     Ok(Json(
         named(&state, to_version_info(row, cat, sch, mdl)).await?,
@@ -344,6 +364,8 @@ pub async fn update_version(
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
         require(&state, user.id, model.id, Privilege::Owner).await?;
+        let place = Place::object(&schema, model.id);
+        upstream::require(&state, user.id, Check::Manage(place)).await?;
     }
     let now = now_ms();
     model::update_version(
@@ -371,7 +393,8 @@ pub async fn delete_version(
     let ver: i32 = version
         .parse()
         .map_err(|_| UcError::invalid_argument("version must be an integer"))?;
-    require_caller(&state, &claims, model.id, &[Privilege::Owner]).await?;
+    let manage = Check::Manage(Place::object(&schema, model.id));
+    require_caller(&state, &claims, &[Privilege::Owner], manage).await?;
     model::delete_version(&state.pool, model.id, ver).await?;
     Ok(StatusCode::OK)
 }
@@ -388,7 +411,9 @@ pub async fn finalize_version(
     let ver: i32 = version
         .parse()
         .map_err(|_| UcError::invalid_argument("version must be an integer"))?;
-    require_caller(&state, &claims, model.id, &[Privilege::Owner]).await?;
+    // CREATE_MODEL_VERSION, as creating the version.
+    let write = Check::Data(Place::object(&schema, model.id), upstream::MODEL_WRITERS);
+    require_caller(&state, &claims, &[Privilege::Owner], write).await?;
     let row = model::get_version(&state.pool, model.id, ver).await?;
     // Update status via raw query
     let status_str = match req.status {

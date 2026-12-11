@@ -2,6 +2,7 @@ use crate::{
     catalog_api::helpers::{
         get_user, listed_name, principal_by_id, resolve_grantee, resolve_principal, Grantee,
     },
+    catalog_api::upstream::{self, Check, Place},
     state::AppState,
 };
 use axum::{
@@ -67,63 +68,92 @@ pub struct GetParams {
     pub principal: Option<String>,
 }
 
-/// Resolve a securable full_name to its UUID by looking up the resource by name.
-async fn resolve_resource_id(
+/// A securable named in a permissions request.
+enum Resource {
+    /// A catalog, schema, table, volume, function or registered model, whose
+    /// grants upstream's update expressions govern.
+    InCatalog(Place),
+    /// The metastore, an external location or a file object.
+    Other(Uuid),
+}
+
+impl Resource {
+    fn id(&self) -> Uuid {
+        match self {
+            Self::InCatalog(place) => place.id(),
+            Self::Other(id) => *id,
+        }
+    }
+}
+
+/// Resolve a securable full_name by looking up the resource by name.
+async fn resolve_resource(
     state: &AppState,
     securable_type: &str,
     full_name: &str,
-) -> Result<Uuid, UcError> {
+) -> Result<Resource, UcError> {
     use crate::catalog_api::helpers::{split2, split3};
     use uc_db::repos::{catalog, external_location, function, model, schema, table, volume};
 
-    match securable_type.to_uppercase().as_str() {
-        "METASTORE" => Ok(state.metastore_id),
-        "CATALOG" => Ok(catalog::get_by_name(&state.pool, full_name).await?.id),
-        "EXTERNAL_LOCATION" => Ok(external_location::get_by_name(&state.pool, full_name)
-            .await?
-            .id),
+    let in_schema = |full_name| async move {
+        let (cat, sch, name) = split3(full_name)?;
+        let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
+        Ok::<_, UcError>((schema, name))
+    };
+    let resource = match securable_type.to_uppercase().as_str() {
+        "METASTORE" => Resource::Other(state.metastore_id),
+        "CATALOG" => Resource::InCatalog(Place::Catalog(
+            catalog::get_by_name(&state.pool, full_name).await?.id,
+        )),
+        "EXTERNAL_LOCATION" => Resource::Other(
+            external_location::get_by_name(&state.pool, full_name)
+                .await?
+                .id,
+        ),
         "SCHEMA" => {
             let (cat, sch) = split2(full_name)?;
-            Ok(schema::get_by_full_name(&state.pool, cat, sch).await?.id)
+            let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
+            Resource::InCatalog(Place::schema(&schema))
         }
         "TABLE" => {
-            let (cat, sch, tbl) = split3(full_name)?;
-            let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
-            Ok(table::get_by_schema_and_name(&state.pool, schema.id, tbl)
+            let (schema, name) = in_schema(full_name).await?;
+            let id = table::get_by_schema_and_name(&state.pool, schema.id, name)
                 .await?
-                .id)
+                .id;
+            Resource::InCatalog(Place::object(&schema, id))
         }
         "VOLUME" => {
-            let (cat, sch, vol) = split3(full_name)?;
-            let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
-            Ok(volume::get_by_schema_and_name(&state.pool, schema.id, vol)
+            let (schema, name) = in_schema(full_name).await?;
+            let id = volume::get_by_schema_and_name(&state.pool, schema.id, name)
                 .await?
-                .id)
+                .id;
+            Resource::InCatalog(Place::object(&schema, id))
         }
-        "FILE" => crate::catalog_api::volume_files::resolve_id(state, full_name).await,
+        "FILE" => {
+            Resource::Other(crate::catalog_api::volume_files::resolve_id(state, full_name).await?)
+        }
         "FUNCTION" => {
-            let (cat, sch, func) = split3(full_name)?;
-            let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
-            Ok(
-                function::get_by_schema_and_name(&state.pool, schema.id, func)
-                    .await?
-                    .id,
-            )
+            let (schema, name) = in_schema(full_name).await?;
+            let id = function::get_by_schema_and_name(&state.pool, schema.id, name)
+                .await?
+                .id;
+            Resource::InCatalog(Place::object(&schema, id))
         }
         "REGISTERED_MODEL" | "MODEL" => {
-            let (cat, sch, mdl) = split3(full_name)?;
-            let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
-            Ok(
-                model::get_model_by_schema_and_name(&state.pool, schema.id, mdl)
-                    .await?
-                    .id,
-            )
+            let (schema, name) = in_schema(full_name).await?;
+            let id = model::get_model_by_schema_and_name(&state.pool, schema.id, name)
+                .await?
+                .id;
+            Resource::InCatalog(Place::object(&schema, id))
         }
-        _ => Err(UcError::invalid_argument(format!(
-            "Unknown securable type: {}",
-            securable_type
-        ))),
-    }
+        _ => {
+            return Err(UcError::invalid_argument(format!(
+                "Unknown securable type: {}",
+                securable_type
+            )))
+        }
+    };
+    Ok(resource)
 }
 
 pub async fn get(
@@ -133,7 +163,9 @@ pub async fn get(
     Query(params): Query<GetParams>,
 ) -> Result<Json<PermissionsList>, UcError> {
     let full_name = wildcard(full_name);
-    let resource_id = resolve_resource_id(&state, &securable_type, &full_name).await?;
+    let resource_id = resolve_resource(&state, &securable_type, &full_name)
+        .await?
+        .id();
 
     let privilege_assignments: Vec<PrivilegeAssignment> =
         if let Some(ref principal) = params.principal {
@@ -181,7 +213,8 @@ pub async fn update(
     Json(req): Json<UpdatePermissions>,
 ) -> Result<Json<PermissionsList>, UcError> {
     let full_name = wildcard(full_name);
-    let resource_id = resolve_resource_id(&state, &securable_type, &full_name).await?;
+    let resource = resolve_resource(&state, &securable_type, &full_name).await?;
+    let resource_id = resource.id();
 
     if state.auth_enabled {
         let caller = get_user(&state, &claims).await?;
@@ -219,6 +252,10 @@ pub async fn update(
                     "OWNER privilege required to grant or revoke OWNER",
                 ));
             }
+        }
+        // Upstream: a metastore admin, or what updating the securable needs.
+        if let (Resource::InCatalog(place), false) = (resource, is_metastore_admin) {
+            upstream::require(&state, caller.id, Check::Manage(place)).await?;
         }
     }
 

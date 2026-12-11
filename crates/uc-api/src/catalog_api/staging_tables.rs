@@ -1,3 +1,4 @@
+use crate::catalog_api::upstream::{self, Check, Place};
 use crate::{catalog_api::helpers::*, state::AppState};
 use axum::{extract::State, Extension, Json};
 use std::sync::Arc;
@@ -22,6 +23,9 @@ pub async fn create(
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
         require(&state, user.id, schema.id, Privilege::CreateTable).await?;
+        // CREATE_STAGING_TABLE: the same as creating a table.
+        let check = Check::Create(Place::schema(&schema), &[Privilege::CreateTable]);
+        upstream::require(&state, user.id, check).await?;
     }
 
     let id = Uuid::now_v7();

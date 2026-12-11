@@ -78,6 +78,10 @@ async fn setup() -> (RbacApp, String) {
         .grant(owner, s.id, Privilege::Owner)
         .await
         .unwrap();
+    // The usage the upstream model asks, as a deployment grants it.
+    for sub in [OWNER, WRITER] {
+        rbac.grant_usage(sub, "c", "s").await;
+    }
     let v = ok(rbac
         .call(
             OWNER,
@@ -140,9 +144,12 @@ async fn permissions(
     .await
 }
 
+/// Grant `add` on the file object at `path`, as OWNER; and the usage the
+/// upstream model asks above it, as a deployment grants it.
 async fn grant(rbac: &RbacApp, path: &str, principal: &str, add: &[&str]) {
     let (s, b) = permissions(rbac, OWNER, path, principal, add, &[]).await;
     assert_eq!(s, StatusCode::OK, "{b}");
+    rbac.grant_usage(principal, "c", "s").await;
 }
 
 async fn path_creds(rbac: &RbacApp, sub: &str, url: &str, op: &str) -> (StatusCode, Value) {
@@ -373,6 +380,7 @@ async fn an_owner_grant_hands_control_of_an_object_to_another_principal() {
     // CONTROLLER grants and reads the key as its owner...
     let (s, b) = permissions(&rbac, CONTROLLER, "c.txt", "reader", &["READ_FILES"], &[]).await;
     assert_eq!(s, StatusCode::OK, "{b}");
+    rbac.grant_usage("reader", "c", "s").await;
     assert_authorized(&path_creds(&rbac, "reader", &url, "READ").await);
     assert_authorized(&path_creds(&rbac, CONTROLLER, &url, "READ_WRITE").await);
     // ...but owns only that key: not another key, nor the right to register.

@@ -1,6 +1,7 @@
 use crate::{
     catalog_api::helpers::{can_write_volume, get_user, holds_any, require_caller},
     catalog_api::locations::{authorize_path, validate_location, PathAccess, PathGrant},
+    catalog_api::upstream::{self, Check, Place},
     state::AppState,
 };
 use axum::{extract::State, Extension, Json};
@@ -26,15 +27,21 @@ pub async fn table_credentials(
 
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
-        let priv_needed = match req.operation {
-            uc_openapi::catalog::CredentialOperation::Read => Privilege::Select,
-            _ => Privilege::Modify,
+        let (priv_needed, data) = match req.operation {
+            uc_openapi::catalog::CredentialOperation::Read => {
+                (Privilege::Select, upstream::TABLE_READERS)
+            }
+            _ => (Privilege::Modify, upstream::TABLE_WRITERS),
         };
         if !holds_any(&state, user.id, table.id, &[priv_needed]).await? {
             return Err(UcError::permission_denied(
                 "Insufficient privileges on table",
             ));
         }
+        // VEND_TABLE_CREDENTIAL: a privilege on the table itself, not only
+        // ownership of its schema or catalog.
+        let place = Place::of_object(&state, table.schema_id, table.id).await?;
+        upstream::require(&state, user.id, Check::Data(place, data)).await?;
     }
 
     let url = table.url.unwrap_or_default();
@@ -58,18 +65,25 @@ pub async fn volume_credentials(
 
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
-        let allowed = match req.operation {
-            uc_openapi::catalog::CredentialOperation::ReadVolume => {
-                holds_any(&state, user.id, volume.id, &[Privilege::ReadVolume]).await?
-            }
+        let (allowed, data) = match req.operation {
+            uc_openapi::catalog::CredentialOperation::ReadVolume => (
+                holds_any(&state, user.id, volume.id, &[Privilege::ReadVolume]).await?,
+                upstream::VOLUME_READERS,
+            ),
             // READ_VOLUME and WRITE_VOLUME (or OWNER, which implies both).
-            _ => can_write_volume(&state, user.id, volume.id).await?,
+            _ => (
+                can_write_volume(&state, user.id, volume.id).await?,
+                upstream::VOLUME_WRITERS,
+            ),
         };
         if !allowed {
             return Err(UcError::permission_denied(
                 "Insufficient privileges on volume",
             ));
         }
+        // VEND_VOLUME_CREDENTIAL.
+        let place = Place::of_object(&state, volume.schema_id, volume.id).await?;
+        upstream::require(&state, user.id, Check::Data(place, data)).await?;
     }
 
     let url = volume.storage_location.unwrap_or_default();
@@ -80,6 +94,11 @@ pub async fn volume_credentials(
 /// Credentials for a function's managed location: `READ` needs EXECUTE or
 /// MANAGE, `READ_WRITE` needs OWNER or MANAGE, the same rules as path
 /// credentials inside it.
+///
+/// Upstream has no function credentials. Under the upstream model they follow
+/// its model version credentials, the nearest: EXECUTE on the function to
+/// read, its OWNER to write, each with usage; MANAGE alone is not enough, as
+/// it never is for upstream's credentials.
 pub async fn function_credentials(
     State(state): State<AppState>,
     Extension(claims): Extension<Arc<UcClaims>>,
@@ -87,14 +106,16 @@ pub async fn function_credentials(
 ) -> Result<Json<TemporaryCredentials>, UcError> {
     use uc_openapi::catalog::CredentialOperation as Op;
     let function = function::get_by_id(&state.pool, req.function_id).await?;
-    let (op, needed): (_, &[Privilege]) = match req.operation {
+    let (op, needed, data): (_, &[Privilege], _) = match req.operation {
         Op::Read => (
             CredentialOperation::Read,
             &[Privilege::Execute, Privilege::Manage],
+            upstream::MODEL_READERS,
         ),
         Op::ReadWrite => (
             CredentialOperation::ReadWrite,
             &[Privilege::Owner, Privilege::Manage],
+            upstream::MODEL_WRITERS,
         ),
         _ => {
             return Err(UcError::invalid_argument(
@@ -109,6 +130,8 @@ pub async fn function_credentials(
                 "Insufficient privileges on function",
             ));
         }
+        let place = Place::of_object(&state, function.schema_id, function.id).await?;
+        upstream::require(&state, user.id, Check::Data(place, data)).await?;
     }
     let url = function.storage_location.ok_or_else(|| {
         UcError::invalid_argument(
@@ -141,12 +164,13 @@ pub async fn model_version_credentials(
     let write = matches!(op, CredentialOperation::ReadWrite);
     // As upstream: EXECUTE to read; to write, CREATE_MODEL_VERSION, which
     // doesn't exist here yet, so the owner.
-    let needed = if write {
-        Privilege::Owner
+    let (needed, data) = if write {
+        (Privilege::Owner, upstream::MODEL_WRITERS)
     } else {
-        Privilege::Execute
+        (Privilege::Execute, upstream::MODEL_READERS)
     };
-    require_caller(&state, &claims, model.id, &[needed]).await?;
+    let check = Check::Data(Place::object(&schema, model.id), data);
+    require_caller(&state, &claims, &[needed], check).await?;
     let version = model::get_version(&state.pool, model.id, requested).await?;
     // As upstream: write only while the version is being registered, read
     // only once it is ready.

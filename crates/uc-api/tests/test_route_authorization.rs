@@ -32,6 +32,9 @@ enum Expect {
     Filtered,
     /// Allowed on purpose; the reason says why, or which change closes it.
     Open(&'static str),
+    /// Open to every caller under the cascade model, and closed as given
+    /// under the upstream model, by its USE_* gates (actorfield/UnityCatalog#21).
+    Until21(&'static Expect),
 }
 use Expect::*;
 
@@ -56,15 +59,16 @@ const fn r(method: &'static str, template: &'static str, expect: Expect) -> Rout
     }
 }
 
-const UNTIL_21: &str = "visible to every caller until the USE_* gates (actorfield/UnityCatalog#21)";
+const UNTIL_21: &str =
+    "visible to every caller under the cascade model; the upstream model gates it (#21)";
 
 const ROUTES: &[Route] = &[
     r("POST", "/api/2.1/unity-catalog/catalogs", Denied),
-    r("GET", "/api/2.1/unity-catalog/catalogs", Open(UNTIL_21)),
+    r("GET", "/api/2.1/unity-catalog/catalogs", Until21(&Filtered)),
     r(
         "GET",
         "/api/2.1/unity-catalog/catalogs/:name",
-        Open(UNTIL_21),
+        Until21(&Denied),
     ),
     r("PATCH", "/api/2.1/unity-catalog/catalogs/:name", Denied),
     r("DELETE", "/api/2.1/unity-catalog/catalogs/:name", Denied),
@@ -73,7 +77,7 @@ const ROUTES: &[Route] = &[
     r(
         "GET",
         "/api/2.1/unity-catalog/schemas/:full_name",
-        Open(UNTIL_21),
+        Until21(&Denied),
     ),
     r("PATCH", "/api/2.1/unity-catalog/schemas/:full_name", Denied),
     r(
@@ -151,12 +155,12 @@ const ROUTES: &[Route] = &[
     r(
         "GET",
         "/api/2.1/unity-catalog/external-locations",
-        Open(UNTIL_21),
+        Until21(&Filtered),
     ),
     r(
         "GET",
         "/api/2.1/unity-catalog/external-locations/:name",
-        Open(UNTIL_21),
+        Until21(&Denied),
     ),
     r(
         "PATCH",
@@ -594,10 +598,16 @@ async fn ungranted_caller_is_refused(model: AuthzModel) {
     for route in ROUTES {
         let (path, body) = request(route.template, route.method, &ids);
         let (status, resp) = rbac.call(STRANGER, route.method, &path, body).await;
-        let ok = match route.expect {
+        let expect = match (route.expect, model) {
+            (Until21(_), AuthzModel::Cascade) => Open(UNTIL_21),
+            (Until21(closed), AuthzModel::Upstream) => *closed,
+            (expect, _) => expect,
+        };
+        let ok = match expect {
             Denied => matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
             Filtered => status == StatusCode::OK && !resp.to_string().contains(SECRET),
             Open(_) => true,
+            Until21(_) => unreachable!("resolved above"),
         };
         if !ok {
             failures.push(format!("{} {path} -> {status} {resp}", route.method));
@@ -734,6 +744,7 @@ async fn select_alone_reads_commits_but_cannot_add_one() {
         .grant(reader, table, uc_types::Privilege::Select)
         .await
         .unwrap();
+    rbac.grant_usage(STRANGER, SECRET, SECRET).await;
     let uri = format!("{UC}/delta/preview/commits");
 
     let get = json!({"table_id": table, "table_uri": location, "start_version": 0});
@@ -771,6 +782,7 @@ async fn execute_alone_reads_a_model_but_cannot_write_its_versions() {
         .grant(reader, model.id, uc_types::Privilege::Execute)
         .await
         .unwrap();
+    rbac.grant_usage(STRANGER, SECRET, SECRET).await;
     // EXECUTE, what get asks for, also lists it.
     let (st, b) = rbac
         .call(
