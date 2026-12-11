@@ -84,6 +84,32 @@ async fn table_list() {
     assert!(names.contains(&"ta") && names.contains(&"tb"));
 }
 
+/// A list page shows each table's properties, as `get` does.
+#[tokio::test]
+async fn table_list_shows_properties() {
+    let (app, _) = build_test_app().await;
+    setup(&app).await;
+    let mut with = make_table("tp");
+    with["properties"] = json!({"aispec.label": "Pumps"});
+    post(&app, &format!("{UC}/tables"), with).await;
+    let (s, body) = get(
+        &app,
+        &format!("{UC}/tables?catalog_name=tbl_cat&schema_name=tbl_sch"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let listed = body["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "tp")
+        .cloned()
+        .unwrap();
+    let (_, one) = get(&app, &format!("{UC}/tables/tbl_cat.tbl_sch.tp")).await;
+    assert_eq!(listed["properties"]["aispec.label"], "Pumps");
+    assert_eq!(listed["properties"], one["properties"], "as get shows them");
+}
+
 #[tokio::test]
 async fn table_delete() {
     let (app, _) = build_test_app().await;

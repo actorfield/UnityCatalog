@@ -94,10 +94,10 @@ Requires the server to be running and seeded first.
 |---|---|
 | Catalogs | list, create, get, update, delete |
 | Schemas | list, create, get, update, delete |
-| Tables | list, create, get, delete |
+| Tables | list, create, get, delete. A list entry carries its `properties`, as `get` does |
 | Volumes | list, create, get, update, delete |
 | Volume files | register, list, get, delete |
-| Functions | list, create, get, update, delete |
+| Functions | list, create, get, update, delete. A list entry carries its `properties`, as `get` does |
 | Registered Models | list, create, get, update, delete |
 | Model Versions | list, create, get, update, finalize, delete |
 | Credentials | list, create, get, update, delete |

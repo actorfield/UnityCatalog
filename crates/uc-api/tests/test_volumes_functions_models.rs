@@ -177,6 +177,47 @@ async fn function_list_and_delete() {
     assert_eq!(s, StatusCode::OK);
 }
 
+/// A list page shows each function's properties, as `get` does, so a client
+/// needn't fetch every entry to show it.
+#[tokio::test]
+async fn function_list_shows_properties() {
+    let (app, _) = build_test_app().await;
+    setup(&app).await;
+    let mut with = make_function("fn_props");
+    with["function_info"]["properties"] =
+        json!({"aispec.name": "Pipe velocity", "aispec.folder": "f1"});
+    post(&app, &format!("{UC}/functions"), with).await;
+    post(&app, &format!("{UC}/functions"), make_function("fn_bare")).await;
+
+    let (s, body) = get(
+        &app,
+        &format!("{UC}/functions?catalog_name=vfm_cat&schema_name=vfm_sch"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let by = |n: &str| {
+        body["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == n)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(
+        by("fn_props")["properties"],
+        json!({"aispec.name": "Pipe velocity", "aispec.folder": "f1"})
+    );
+    let (_, one) = get(&app, &format!("{UC}/functions/vfm_cat.vfm_sch.fn_props")).await;
+    assert_eq!(
+        by("fn_props")["properties"],
+        one["properties"],
+        "as get shows them"
+    );
+    let (_, bare) = get(&app, &format!("{UC}/functions/vfm_cat.vfm_sch.fn_bare")).await;
+    assert_eq!(by("fn_bare")["properties"], bare["properties"]);
+}
+
 #[tokio::test]
 async fn function_param_type_name_returned() {
     let (app, _) = build_test_app().await;
