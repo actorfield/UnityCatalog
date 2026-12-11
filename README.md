@@ -173,11 +173,25 @@ To see what is still missing, a metastore admin can call:
 GET /api/1.0/unity-control/authz/upstream-check
 ```
 
-It evaluates the live grants under both models and lists, per user, each
-`(securable_type, full_name, action)` that `cascade` allows and `upstream` would
-deny. The actions are `GET`, `LIST`, `UPDATE`, `DELETE`, `READ_DATA` and
-`WRITE_DATA`. An empty `principals` list means nobody loses access. Catalog and
-schema metadata, which `cascade` shows to everyone, is not reported.
+It evaluates the live grants under both models, as the handlers check them, and
+lists, per user, each `(securable_type, full_name, action)` that `cascade`
+allows and `upstream` would deny. An empty `principals` list means nobody loses
+access. The actions are:
+
+- catalogs: `GET`, `UPDATE`, `CREATE_SCHEMA`
+- schemas: `GET`, `UPDATE`, `CREATE_TABLE` (staging tables too),
+  `CREATE_VOLUME`, `CREATE_FUNCTION`, `CREATE_MODEL`
+- tables, volumes, functions and registered models: `GET`, `DELETE`,
+  `READ_DATA`, `WRITE_DATA`
+- file objects (`FILE`, named `<volume>/<path>`): `GET`, `DELETE`,
+  `READ_DATA`, `WRITE_DATA` through a grant on the object
+- external locations: `GET`
+
+Catalog, schema and external location `GET` are open to every caller under
+`cascade`, so a user with no grant there is listed as losing them.
+Changing grants is not listed separately: under `upstream` it asks the same as
+`UPDATE` on a catalog or schema, `DELETE` on an object, and usage on a file
+object, as every file action does.
 
 ## Groups
 

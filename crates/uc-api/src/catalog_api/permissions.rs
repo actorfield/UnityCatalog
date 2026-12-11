@@ -73,7 +73,9 @@ enum Resource {
     /// A catalog, schema, table, volume, function or registered model, whose
     /// grants upstream's update expressions govern.
     InCatalog(Place),
-    /// The metastore, an external location or a file object.
+    /// A file object, in the volume at `volume`.
+    File { id: Uuid, volume: Place },
+    /// The metastore or an external location.
     Other(Uuid),
 }
 
@@ -81,7 +83,7 @@ impl Resource {
     fn id(&self) -> Uuid {
         match self {
             Self::InCatalog(place) => place.id(),
-            Self::Other(id) => *id,
+            Self::File { id, .. } | Self::Other(id) => *id,
         }
     }
 }
@@ -130,7 +132,9 @@ async fn resolve_resource(
             Resource::InCatalog(Place::object(&schema, id))
         }
         "FILE" => {
-            Resource::Other(crate::catalog_api::volume_files::resolve_id(state, full_name).await?)
+            let (id, volume) =
+                crate::catalog_api::volume_files::resolve_id(state, full_name).await?;
+            Resource::File { id, volume }
         }
         "FUNCTION" => {
             let (schema, name) = in_schema(full_name).await?;
@@ -254,8 +258,16 @@ pub async fn update(
             }
         }
         // Upstream: a metastore admin, or what updating the securable needs.
-        if let (Resource::InCatalog(place), false) = (resource, is_metastore_admin) {
-            upstream::require(&state, caller.id, Check::Manage(place)).await?;
+        // A file object's, as every action on one: usage on its volume's
+        // catalog and schema.
+        match (resource, is_metastore_admin) {
+            (Resource::InCatalog(place), false) => {
+                upstream::require(&state, caller.id, Check::Manage(place)).await?
+            }
+            (Resource::File { volume, .. }, false) => {
+                upstream::require(&state, caller.id, Check::Usage(volume)).await?
+            }
+            _ => {}
         }
     }
 

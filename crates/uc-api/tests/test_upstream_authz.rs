@@ -527,6 +527,18 @@ fn losses(report: &Value, sub: &str) -> Vec<String> {
         .collect()
 }
 
+/// [`losses`] in the catalog, without the external location every user
+/// without a grant on it loses sight of.
+fn in_catalog(report: &Value, sub: &str) -> Vec<String> {
+    let mut l = losses(report, sub);
+    l.retain(|l| !l.starts_with("EXTERNAL_LOCATION "));
+    l
+}
+
+async fn check(rbac: &RbacApp) -> Value {
+    ok(rbac.call(ADMIN, "GET", CHECK, None).await)
+}
+
 #[tokio::test]
 async fn the_check_lists_who_would_lose_access_and_to_what() {
     // It compares the models whichever one the server runs.
@@ -537,15 +549,24 @@ async fn the_check_lists_who_would_lose_access_and_to_what() {
         grant(&rbac, "reader", "tables", "c.s.t", Privilege::Select).await;
         rbac.grant_usage("reader", "c", "s").await;
 
-        let report = ok(rbac.call(ADMIN, "GET", CHECK, None).await);
+        let report = check(&rbac).await;
         assert_eq!(
-            losses(&report, USER),
-            ["TABLE c.s.t GET", "TABLE c.s.t READ_DATA"],
+            in_catalog(&report, USER),
+            [
+                "CATALOG c GET",
+                "SCHEMA c.s GET",
+                "TABLE c.s.t GET",
+                "TABLE c.s.t READ_DATA"
+            ],
             "{report}"
         );
-        assert!(losses(&report, "reader").is_empty(), "{report}");
+        assert!(in_catalog(&report, "reader").is_empty(), "{report}");
+        // The external location, open under the cascade model.
+        assert_eq!(losses(&report, "reader"), ["EXTERNAL_LOCATION root GET"]);
+        grant_on_root(&rbac, "reader", Privilege::ReadFiles).await;
+        assert!(losses(&check(&rbac).await, "reader").is_empty());
         // OWNER of the catalog keeps metadata but loses every object's data.
-        let cat_owner = losses(&report, CAT_OWNER);
+        let cat_owner = in_catalog(&report, CAT_OWNER);
         for lost in [
             "TABLE c.s.t READ_DATA",
             "VOLUME c.s.v WRITE_DATA",
@@ -562,8 +583,160 @@ async fn the_check_lists_who_would_lose_access_and_to_what() {
 
         // Granting what the losses name clears them.
         rbac.grant_usage(USER, "c", "s").await;
-        let report = ok(rbac.call(ADMIN, "GET", CHECK, None).await);
-        assert!(losses(&report, USER).is_empty(), "{report}");
+        let report = check(&rbac).await;
+        assert!(in_catalog(&report, USER).is_empty(), "{report}");
+    }
+}
+
+async fn grant_on_root(rbac: &RbacApp, sub: &str, p: Privilege) {
+    let root = uc_db::repos::external_location::get_by_name(&rbac.pool, "root")
+        .await
+        .unwrap();
+    let user = rbac.user_id(sub).await;
+    rbac.authorizer.grant(user, root.id, p).await.unwrap();
+}
+
+/// What the upstream model asks to create a table in c.s: usage, and
+/// CREATE_TABLE on the schema itself (a catalog's OWNER doesn't reach it).
+async fn grant_create_table(rbac: &RbacApp, sub: &str) {
+    rbac.grant_usage(sub, "c", "s").await;
+    grant(rbac, sub, "schema", "c.s", Privilege::CreateTable).await;
+}
+
+/// Creating a table as `sub` under `model`, in a fresh app with the same
+/// grants: whether it is allowed.
+async fn creates_table(model: AuthzModel, sub: &str, granted: bool) -> bool {
+    let rbac = setup(model).await;
+    grant(&rbac, "writer", "schema", "c.s", Privilege::CreateTable).await;
+    if granted {
+        grant_create_table(&rbac, sub).await;
+    }
+    let (s, b) = rbac
+        .call(
+            sub,
+            "POST",
+            &format!("{UC}/tables"),
+            Some(
+                json!({"name": "new", "catalog_name": "c", "schema_name": "s",
+                        "table_type": "MANAGED", "data_source_format": "DELTA",
+                        "columns": []}),
+            ),
+        )
+        .await;
+    assert!(s == StatusCode::OK || s == StatusCode::FORBIDDEN, "{s} {b}");
+    s == StatusCode::OK
+}
+
+#[tokio::test]
+async fn the_check_reports_creates_as_the_handlers_answer_them() {
+    // `writer` holds only CREATE_TABLE on c.s; CAT_OWNER owns c, not c.s.
+    for sub in ["writer", CAT_OWNER] {
+        let loses = creates_table(AuthzModel::Cascade, sub, false).await
+            && !creates_table(AuthzModel::Upstream, sub, false).await;
+        assert!(loses, "{sub}: the handlers changed");
+        let rbac = setup(AuthzModel::Cascade).await;
+        grant(&rbac, "writer", "schema", "c.s", Privilege::CreateTable).await;
+        let reported = losses(&check(&rbac).await, sub);
+        assert!(
+            reported.contains(&"SCHEMA c.s CREATE_TABLE".to_string()),
+            "{sub}: {reported:?}"
+        );
+        // Granted that, the upstream model creates too, and the check is quiet.
+        assert!(
+            creates_table(AuthzModel::Upstream, sub, true).await,
+            "{sub}"
+        );
+        grant_create_table(&rbac, sub).await;
+        let reported = losses(&check(&rbac).await, sub);
+        assert!(
+            !reported.contains(&"SCHEMA c.s CREATE_TABLE".to_string()),
+            "{sub}: {reported:?}"
+        );
+    }
+    // The catalog's owner loses every create in a schema it doesn't own.
+    let rbac = setup(AuthzModel::Upstream).await;
+    let reported = losses(&check(&rbac).await, CAT_OWNER);
+    for lost in [
+        "CREATE_TABLE",
+        "CREATE_VOLUME",
+        "CREATE_FUNCTION",
+        "CREATE_MODEL",
+    ] {
+        assert!(
+            reported.contains(&format!("SCHEMA c.s {lost}")),
+            "{lost}: {reported:?}"
+        );
+    }
+    assert!(!reported.contains(&"CATALOG c CREATE_SCHEMA".to_string()));
+}
+
+/// The admin registers `doc` in volume `c.s.v`; `guest` gets `privilege` on
+/// it and nothing else.
+async fn file_for_guest(model: AuthzModel, privilege: Privilege) -> RbacApp {
+    let rbac = setup(model).await;
+    ok(rbac
+        .call(
+            ADMIN,
+            "POST",
+            &format!("{UC}/volumes/c.s.v/files"),
+            Some(json!({"path": "doc"})),
+        )
+        .await);
+    let v = id_of(&rbac, "volumes", "c.s.v").await;
+    let doc = uc_db::repos::volume_file::get(&rbac.pool, v, "doc")
+        .await
+        .unwrap();
+    let guest = rbac.user_id("guest").await;
+    rbac.authorizer
+        .grant(guest, doc.id, privilege)
+        .await
+        .unwrap();
+    rbac
+}
+
+#[tokio::test]
+async fn the_check_reports_file_objects() {
+    let rbac = file_for_guest(AuthzModel::Cascade, Privilege::ReadFiles).await;
+    let reported = in_catalog(&check(&rbac).await, "guest");
+    for lost in ["FILE c.s.v/doc GET", "FILE c.s.v/doc READ_DATA"] {
+        assert!(reported.contains(&lost.to_string()), "{lost}: {reported:?}");
+    }
+    assert!(!reported.contains(&"FILE c.s.v/doc WRITE_DATA".to_string()));
+    // As the handlers answer it.
+    for model in MODELS {
+        let rbac = file_for_guest(model, Privilege::ReadFiles).await;
+        let (s, b) = get(&rbac, "guest", "volumes/c.s.v/files/doc").await;
+        let want = if rbac.upstream() {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(s, want, "{model:?}: {b}");
+    }
+    rbac.grant_usage("guest", "c", "s").await;
+    let reported = in_catalog(&check(&rbac).await, "guest");
+    assert!(
+        !reported.iter().any(|l| l.starts_with("FILE ")),
+        "{reported:?}"
+    );
+}
+
+#[tokio::test]
+async fn changing_a_file_objects_grants_needs_usage_under_upstream() {
+    for model in MODELS {
+        let rbac = file_for_guest(model, Privilege::Owner).await;
+        let uri = format!("{UC}/permissions/FILE/c.s.v/doc");
+        let body = json!({"changes": [{"principal": USER, "add": ["READ_FILES"], "remove": []}]});
+        let patch = || rbac.call("guest", "PATCH", &uri, Some(body.clone()));
+        let (s, b) = patch().await;
+        let want = if rbac.upstream() {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(s, want, "{model:?}: {b}");
+        rbac.grant_usage("guest", "c", "s").await;
+        ok(patch().await);
     }
 }
 

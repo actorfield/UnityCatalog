@@ -250,10 +250,14 @@ pub async fn delete(
 }
 
 /// For `PATCH`/`GET /permissions/FILE/<volume full name>/<path>`.
-pub async fn resolve_id(state: &AppState, full_name: &str) -> Result<Uuid, UcError> {
+/// Returns the file object's id and where its volume sits.
+pub async fn resolve_id(state: &AppState, full_name: &str) -> Result<(Uuid, Place), UcError> {
     let (volume_name, path) = full_name
         .split_once('/')
         .ok_or_else(|| UcError::invalid_argument("expected catalog.schema.volume/path"))?;
-    let (volume, _) = volume_by_name(state, volume_name).await?;
-    Ok(volume_file::get(&state.pool, volume.id, path).await?.id)
+    let (volume, place) = volume_by_name(state, volume_name).await?;
+    Ok((
+        volume_file::get(&state.pool, volume.id, path).await?.id,
+        place,
+    ))
 }

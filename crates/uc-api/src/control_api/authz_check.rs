@@ -4,13 +4,11 @@
 //!
 //! The live policy is copied into two authorizers, one per model, and every
 //! user is asked every action below on every catalog, schema, table, volume,
-//! function and registered model, as the handlers ask it: this server's own
-//! check, and under the upstream model upstream's expression as well. An
-//! action the cascade model allows and the upstream model denies is a loss.
-//! The work is users × securables, for an operator to run once, not a hot path.
-//!
-//! Catalog and schema metadata, open to every caller under the cascade model,
-//! are not reported: every user would lose them, which says nothing.
+//! function, registered model, file object and external location, as the
+//! handlers ask it: this server's own check, and under the upstream model
+//! upstream's expression as well. An action the cascade model allows and the
+//! upstream model denies is a loss. The work is users × securables, for an
+//! operator to run once, not a hot path.
 
 use crate::catalog_api::helpers::{holds_any, principal_name, require_metastore_admin};
 use crate::catalog_api::upstream::{self, Check, Place};
@@ -19,7 +17,10 @@ use axum::{extract::State, Extension, Json};
 use std::future::Future;
 use std::sync::Arc;
 use uc_auth::{AuthzModel, UcClaims};
-use uc_db::repos::{catalog, function, model, schema, table, user, volume};
+use uc_db::models::schema::SchemaRow;
+use uc_db::repos::{
+    catalog, external_location, function, model, schema, table, user, volume, volume_file,
+};
 use uc_errors::{ErrorCode, UcError};
 use uc_types::Privilege;
 use uuid::Uuid;
@@ -43,22 +44,25 @@ pub struct Loss {
     pub action: &'static str,
 }
 
-/// This server's own check for an action.
+/// This server's own check for an action, on the securable's id.
 enum Need {
+    /// None: open to every caller (catalog, schema and external location
+    /// metadata under the cascade model).
+    Open,
     /// One of these, on the securable or inherited.
     Any(&'static [Privilege]),
     /// Every one of these.
     All(&'static [Privilege]),
 }
 
-/// An action on a securable, as both models' handlers check it.
+/// An action on one securable, as both models' handlers check it.
 struct Action {
     name: &'static str,
     own: Need,
-    upstream: fn(Place) -> Check<'static>,
+    upstream: Check<'static>,
 }
 
-const fn action(name: &'static str, own: Need, upstream: fn(Place) -> Check<'static>) -> Action {
+const fn action(name: &'static str, own: Need, upstream: Check<'static>) -> Action {
     Action {
         name,
         own,
@@ -66,107 +70,169 @@ const fn action(name: &'static str, own: Need, upstream: fn(Place) -> Check<'sta
     }
 }
 
-const CATALOG: &[Action] = &[action(
-    "UPDATE",
-    Need::Any(&[Privilege::Owner]),
-    Check::Manage,
-)];
-
-const SCHEMA: &[Action] = &[
-    action(
-        "LIST",
-        Need::Any(&[Privilege::UseSchema, Privilege::Manage]),
-        |p| Check::Read(p, &Privilege::UseSchema),
-    ),
-    action("UPDATE", Need::Any(&[Privilege::Owner]), Check::Manage),
-];
-
-const TABLE: &[Action] = &[
-    action(
-        "GET",
-        Need::Any(&[Privilege::Select, Privilege::Manage]),
-        |p| Check::Read(p, &Privilege::Select),
-    ),
-    action(
-        "DELETE",
-        Need::Any(&[Privilege::Owner, Privilege::Manage]),
-        Check::Manage,
-    ),
-    action("READ_DATA", Need::Any(&[Privilege::Select]), |p| {
-        Check::Data(p, upstream::TABLE_READERS)
-    }),
-    action("WRITE_DATA", Need::Any(&[Privilege::Modify]), |p| {
-        Check::Data(p, upstream::TABLE_WRITERS)
-    }),
-];
-
-const VOLUME: &[Action] = &[
-    action(
-        "GET",
-        Need::Any(&[Privilege::ReadVolume, Privilege::Manage]),
-        |p| Check::Read(p, &Privilege::ReadVolume),
-    ),
-    action(
-        "DELETE",
-        Need::Any(&[Privilege::Owner, Privilege::Manage]),
-        Check::Manage,
-    ),
-    action("READ_DATA", Need::Any(&[Privilege::ReadVolume]), |p| {
-        Check::Data(p, upstream::VOLUME_READERS)
-    }),
-    action(
-        "WRITE_DATA",
-        Need::All(&[Privilege::ReadVolume, Privilege::WriteVolume]),
-        |p| Check::Data(p, upstream::VOLUME_WRITERS),
-    ),
-];
-
-const FUNCTION: &[Action] = &[
-    action(
-        "GET",
-        Need::Any(&[Privilege::Execute, Privilege::Manage]),
-        |p| Check::Read(p, &Privilege::Execute),
-    ),
-    action(
-        "DELETE",
-        Need::Any(&[Privilege::Owner, Privilege::Manage]),
-        Check::Manage,
-    ),
-    action(
-        "READ_DATA",
-        Need::Any(&[Privilege::Execute, Privilege::Manage]),
-        |p| Check::Data(p, upstream::MODEL_READERS),
-    ),
-    action(
-        "WRITE_DATA",
-        Need::Any(&[Privilege::Owner, Privilege::Manage]),
-        |p| Check::Data(p, upstream::MODEL_WRITERS),
-    ),
-];
-
-const MODEL: &[Action] = &[
-    action("GET", Need::Any(&[Privilege::Execute]), |p| {
-        Check::Read(p, &Privilege::Execute)
-    }),
-    action(
-        "DELETE",
-        Need::Any(&[Privilege::Owner, Privilege::Manage]),
-        Check::Manage,
-    ),
-    action("READ_DATA", Need::Any(&[Privilege::Execute]), |p| {
-        Check::Data(p, upstream::MODEL_READERS)
-    }),
-    action("WRITE_DATA", Need::Any(&[Privilege::Owner]), |p| {
-        Check::Data(p, upstream::MODEL_WRITERS)
-    }),
-];
-
 /// A securable and the actions asked of it.
 struct Securable {
     securable_type: &'static str,
     full_name: String,
-    place: Place,
-    actions: &'static [Action],
+    /// What this server's own checks are asked of.
+    id: Uuid,
+    actions: Vec<Action>,
+}
+
+/// A catalog's actions: seeing it, updating it, creating a schema in it.
+fn catalog_actions(c: Place) -> Vec<Action> {
+    vec![
+        action("GET", Need::Open, Check::Read(c, &Privilege::UseCatalog)),
+        action("UPDATE", Need::Any(&[Privilege::Owner]), Check::Manage(c)),
+        action(
+            "CREATE_SCHEMA",
+            Need::Any(&[Privilege::CreateSchema]),
+            Check::Create(c, &[Privilege::CreateSchema]),
+        ),
+    ]
+}
+
+/// A schema's actions: seeing it, updating it, creating in it (a staging
+/// table asks what a table does).
+fn schema_actions(s: Place) -> Vec<Action> {
+    let create = |name, privilege: &'static [Privilege], upstream: &'static [Privilege]| {
+        action(name, Need::Any(privilege), Check::Create(s, upstream))
+    };
+    vec![
+        action("GET", Need::Open, Check::Read(s, &Privilege::UseSchema)),
+        action("UPDATE", Need::Any(&[Privilege::Owner]), Check::Manage(s)),
+        create(
+            "CREATE_TABLE",
+            &[Privilege::CreateTable],
+            &[Privilege::CreateTable],
+        ),
+        create(
+            "CREATE_VOLUME",
+            &[Privilege::CreateVolume],
+            &[Privilege::CreateVolume],
+        ),
+        create(
+            "CREATE_FUNCTION",
+            &[Privilege::CreateFunction],
+            &[Privilege::CreateFunction],
+        ),
+        create(
+            "CREATE_MODEL",
+            &[Privilege::CreateModel],
+            &[Privilege::CreateModel, Privilege::CreateFunction],
+        ),
+    ]
+}
+
+/// What the handlers of an object in a schema ask: (read for get, read and
+/// write data) as this server's own checks, then as upstream's.
+struct ObjectRules {
+    securable_type: &'static str,
+    get: &'static [Privilege],
+    read: &'static Privilege,
+    read_data: Need,
+    read_data_upstream: &'static [Privilege],
+    write_data: Need,
+    write_data_upstream: &'static [Privilege],
+}
+
+const TABLE: ObjectRules = ObjectRules {
+    securable_type: "TABLE",
+    get: &[Privilege::Select, Privilege::Manage],
+    read: &Privilege::Select,
+    read_data: Need::Any(&[Privilege::Select]),
+    read_data_upstream: upstream::TABLE_READERS,
+    write_data: Need::Any(&[Privilege::Modify]),
+    write_data_upstream: upstream::TABLE_WRITERS,
+};
+
+const VOLUME: ObjectRules = ObjectRules {
+    securable_type: "VOLUME",
+    get: &[Privilege::ReadVolume, Privilege::Manage],
+    read: &Privilege::ReadVolume,
+    read_data: Need::Any(&[Privilege::ReadVolume]),
+    read_data_upstream: upstream::VOLUME_READERS,
+    write_data: Need::All(&[Privilege::ReadVolume, Privilege::WriteVolume]),
+    write_data_upstream: upstream::VOLUME_WRITERS,
+};
+
+const FUNCTION: ObjectRules = ObjectRules {
+    securable_type: "FUNCTION",
+    get: &[Privilege::Execute, Privilege::Manage],
+    read: &Privilege::Execute,
+    read_data: Need::Any(&[Privilege::Execute, Privilege::Manage]),
+    read_data_upstream: upstream::MODEL_READERS,
+    write_data: Need::Any(&[Privilege::Owner, Privilege::Manage]),
+    write_data_upstream: upstream::MODEL_WRITERS,
+};
+
+const MODEL: ObjectRules = ObjectRules {
+    securable_type: "REGISTERED_MODEL",
+    get: &[Privilege::Execute],
+    read: &Privilege::Execute,
+    read_data: Need::Any(&[Privilege::Execute]),
+    read_data_upstream: upstream::MODEL_READERS,
+    write_data: Need::Any(&[Privilege::Owner]),
+    write_data_upstream: upstream::MODEL_WRITERS,
+};
+
+fn object(rules: ObjectRules, prefix: &str, name: &str, place: Place) -> Securable {
+    Securable {
+        securable_type: rules.securable_type,
+        full_name: format!("{prefix}.{name}"),
+        id: place.id(),
+        actions: vec![
+            action("GET", Need::Any(rules.get), Check::Read(place, rules.read)),
+            action(
+                "DELETE",
+                Need::Any(&[Privilege::Owner, Privilege::Manage]),
+                Check::Manage(place),
+            ),
+            action(
+                "READ_DATA",
+                rules.read_data,
+                Check::Data(place, rules.read_data_upstream),
+            ),
+            action(
+                "WRITE_DATA",
+                rules.write_data,
+                Check::Data(place, rules.write_data_upstream),
+            ),
+        ],
+    }
+}
+
+/// A file object in the volume at `volume`: its own privileges, and usage on
+/// the volume's catalog and schema under the upstream model.
+fn file(volume_name: &str, path: &str, id: Uuid, volume: Place) -> Securable {
+    let usage = Check::Usage(volume);
+    Securable {
+        securable_type: "FILE",
+        full_name: format!("{volume_name}/{path}"),
+        id,
+        actions: vec![
+            action(
+                "GET",
+                Need::Any(&[
+                    Privilege::ReadFiles,
+                    Privilege::Manage,
+                    Privilege::ReadVolume,
+                ]),
+                usage,
+            ),
+            action(
+                "DELETE",
+                Need::Any(&[Privilege::Owner, Privilege::Manage]),
+                usage,
+            ),
+            action("READ_DATA", Need::All(&[Privilege::ReadFiles]), usage),
+            action(
+                "WRITE_DATA",
+                Need::All(&[Privilege::ReadFiles, Privilege::WriteFiles]),
+                usage,
+            ),
+        ],
+    }
 }
 
 pub async fn upstream_check(
@@ -190,9 +256,9 @@ pub async fn upstream_check(
     for u in users {
         let mut losses = Vec::new();
         for s in &securables {
-            for a in s.actions {
-                if allowed(&cascade, u.id, s.place, a).await?
-                    && !allowed(&upstream, u.id, s.place, a).await?
+            for a in &s.actions {
+                if allowed(&cascade, u.id, s.id, a).await?
+                    && !allowed(&upstream, u.id, s.id, a).await?
                 {
                     losses.push(Loss {
                         securable_type: s.securable_type,
@@ -226,80 +292,93 @@ async fn under(state: &AppState, model: AuthzModel) -> Result<Option<AppState>, 
         }))
 }
 
-/// Whether `user` may do `action` under `state`'s model, as its handler asks.
-async fn allowed(
-    state: &AppState,
-    user: Uuid,
-    place: Place,
-    action: &Action,
-) -> Result<bool, UcError> {
+/// Whether `user` may do `action` on the securable `id` under `state`'s
+/// model, as its handler asks.
+async fn allowed(state: &AppState, user: Uuid, id: Uuid, action: &Action) -> Result<bool, UcError> {
     let own = match action.own {
-        Need::Any(privileges) => holds_any(state, user, place.id(), privileges).await?,
+        Need::Open => true,
+        Need::Any(privileges) => holds_any(state, user, id, privileges).await?,
         Need::All(privileges) => {
             let mut all = true;
             for p in privileges {
-                all = all && holds_any(state, user, place.id(), std::slice::from_ref(p)).await?;
+                all = all && holds_any(state, user, id, std::slice::from_ref(p)).await?;
             }
             all
         }
     };
     Ok(own
         && (state.authz_model == AuthzModel::Cascade
-            || upstream::allows(state, user, (action.upstream)(place)).await?))
+            || upstream::allows(state, user, action.upstream).await?))
 }
 
-/// Every catalog, schema, table, volume, function and registered model, in
-/// name order.
+/// Every securable, in name order.
 async fn securables(state: &AppState) -> Result<Vec<Securable>, UcError> {
     let pool = &state.pool;
     let mut out = Vec::new();
     for c in pages(|t| async move { catalog::list(pool, t.as_deref(), 1000).await }).await? {
+        let place = Place::Catalog(c.id);
         out.push(Securable {
             securable_type: "CATALOG",
             full_name: c.name.clone(),
-            place: Place::Catalog(c.id),
-            actions: CATALOG,
+            id: c.id,
+            actions: catalog_actions(place),
         });
         let schemas = pages(|t| async move { schema::list(pool, c.id, t.as_deref(), 1000).await });
         for s in schemas.await? {
-            let prefix = format!("{}.{}", c.name, s.name);
-            out.push(Securable {
-                securable_type: "SCHEMA",
-                full_name: prefix.clone(),
-                place: Place::schema(&s),
-                actions: SCHEMA,
-            });
-            let object = |securable_type, name: &str, id, actions| Securable {
-                securable_type,
-                full_name: format!("{prefix}.{name}"),
-                place: Place::object(&s, id),
-                actions,
-            };
-            let id = s.id;
-            for r in
-                pages(|t| async move { table::list(pool, id, t.as_deref(), 1000).await }).await?
-            {
-                out.push(object("TABLE", &r.name, r.id, TABLE));
-            }
-            for r in
-                pages(|t| async move { volume::list(pool, id, t.as_deref(), 1000).await }).await?
-            {
-                out.push(object("VOLUME", &r.name, r.id, VOLUME));
-            }
-            for r in
-                pages(|t| async move { function::list(pool, id, t.as_deref(), 1000).await }).await?
-            {
-                out.push(object("FUNCTION", &r.name, r.id, FUNCTION));
-            }
-            for r in
-                pages(|t| async move { model::list_models(pool, id, t.as_deref(), 1000).await })
-                    .await?
-            {
-                out.push(object("REGISTERED_MODEL", &r.name, r.id, MODEL));
-            }
+            in_schema(state, &format!("{}.{}", c.name, s.name), &s, &mut out).await?;
         }
     }
+    for l in
+        pages(|t| async move { external_location::list(pool, t.as_deref(), 1000).await }).await?
+    {
+        out.push(Securable {
+            securable_type: "EXTERNAL_LOCATION",
+            full_name: l.name,
+            id: l.id,
+            actions: vec![action("GET", Need::Open, Check::Location(l.id))],
+        });
+    }
     Ok(out)
+}
+
+/// The schema `prefix`, everything in it, and the file objects in its
+/// volumes.
+async fn in_schema(
+    state: &AppState,
+    prefix: &str,
+    s: &SchemaRow,
+    out: &mut Vec<Securable>,
+) -> Result<(), UcError> {
+    let pool = &state.pool;
+    let id = s.id;
+    out.push(Securable {
+        securable_type: "SCHEMA",
+        full_name: prefix.to_string(),
+        id,
+        actions: schema_actions(Place::schema(s)),
+    });
+    for r in pages(|t| async move { table::list(pool, id, t.as_deref(), 1000).await }).await? {
+        out.push(object(TABLE, prefix, &r.name, Place::object(s, r.id)));
+    }
+    for r in pages(|t| async move { volume::list(pool, id, t.as_deref(), 1000).await }).await? {
+        let place = Place::object(s, r.id);
+        out.push(object(VOLUME, prefix, &r.name, place));
+        let volume_name = format!("{prefix}.{}", r.name);
+        let files =
+            pages(|t| async move { volume_file::list(pool, r.id, t.as_deref(), 1000).await });
+        for f in files.await? {
+            out.push(file(&volume_name, &f.path, f.id, place));
+        }
+    }
+    for r in pages(|t| async move { function::list(pool, id, t.as_deref(), 1000).await }).await? {
+        out.push(object(FUNCTION, prefix, &r.name, Place::object(s, r.id)));
+    }
+    for r in
+        pages(|t| async move { model::list_models(pool, id, t.as_deref(), 1000).await }).await?
+    {
+        out.push(object(MODEL, prefix, &r.name, Place::object(s, r.id)));
+    }
+    Ok(())
 }
 
 /// Every row of a paged list.
