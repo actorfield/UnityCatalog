@@ -256,3 +256,56 @@ async fn other_credential_endpoints_refuse_it() {
         .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
 }
+
+async fn path_creds_v(
+    rbac: &RbacApp,
+    sub: &str,
+    url: &str,
+    op: &str,
+    version: &str,
+) -> (StatusCode, Value) {
+    rbac.call(
+        sub,
+        "POST",
+        &format!("{UC}/temporary-path-credentials"),
+        Some(json!({"url": url, "operation": op, "version_id": version})),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_read_can_ask_for_one_version_and_a_write_cannot() {
+    let (rbac, loc, _) = setup().await;
+    let url = format!("{loc}/doc");
+    for op in ["READ", "PATH_READ"] {
+        let r = path_creds_v(&rbac, READER, &url, op, "3HL4kqtJlcpXroDTDmJ+rmSpXd3dIbrHY").await;
+        assert_vended(&rbac, &r, &url, CredentialOperation::Read);
+        let ctx = rbac.vendor.seen().pop().unwrap();
+        assert_eq!(
+            ctx.version_id.as_deref(),
+            Some("3HL4kqtJlcpXroDTDmJ+rmSpXd3dIbrHY")
+        );
+    }
+    // Without one, the current version, as before.
+    let r = path_creds(&rbac, READER, &url, "READ").await;
+    assert_vended(&rbac, &r, &url, CredentialOperation::Read);
+    assert_eq!(rbac.vendor.seen().pop().unwrap().version_id, None);
+
+    let before = rbac.vendor.seen().len();
+    for op in ["READ_WRITE", "PATH_READ_WRITE", "PATH_CREATE_TABLE", MANAGE] {
+        let (s, b) = path_creds_v(&rbac, OWNER, &url, op, "v1").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{op}: {b}");
+    }
+    for bad in ["", "a b", "x\u{7f}", &"v".repeat(1025)] {
+        let (s, b) = path_creds_v(&rbac, READER, &url, "READ", bad).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad:?}: {b}");
+    }
+    assert_eq!(rbac.vendor.seen().len(), before, "nothing vended");
+}
+
+#[tokio::test]
+async fn a_version_needs_the_same_read_access_as_the_object() {
+    let (rbac, loc, _) = setup().await;
+    let url = format!("{loc}/doc");
+    assert_forbidden(&path_creds_v(&rbac, "stranger", &url, "READ", "v1").await);
+}

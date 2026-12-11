@@ -181,13 +181,17 @@ pub async fn model_version_credentials(
     Ok(Json(state.credential_vendor.vend(&ctx).await?))
 }
 
-/// Credentials for a path: see `locations::authorize_path`.
+/// Credentials for a path: see `locations::authorize_path`. With
+/// `version_id`, a read's presigned URL is signed for that object version.
 pub async fn path_credentials(
     State(state): State<AppState>,
     Extension(claims): Extension<Arc<UcClaims>>,
     Json(req): Json<GenerateTemporaryPathCredential>,
 ) -> Result<Json<TemporaryCredentials>, UcError> {
     validate_location(&req.url)?;
+    if let Some(v) = &req.version_id {
+        validate_version_id(v, &req.operation)?;
+    }
     let mut grant = PathGrant::Securable;
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
@@ -218,8 +222,30 @@ pub async fn path_credentials(
         (PathGrant::FileObject, _) => CredentialOperation::WriteVersions,
         (PathGrant::Securable, op) => op,
     };
-    let ctx = build_ctx(&req.url, op, None, &state).await?;
+    let mut ctx = build_ctx(&req.url, op, None, &state).await?;
+    ctx.version_id = req.version_id;
     Ok(Json(state.credential_vendor.vend(&ctx).await?))
+}
+
+/// A version id names one version of one object, for a read only: a write
+/// creates a new version, and an object key is what `url` names. S3's ids are
+/// opaque, up to 1024 bytes; refuse anything that isn't plain printable ASCII.
+fn validate_version_id(
+    v: &str,
+    op: &uc_openapi::catalog::CredentialOperation,
+) -> Result<(), UcError> {
+    use uc_openapi::catalog::CredentialOperation as Op;
+    if !matches!(op, Op::Read | Op::PathRead) {
+        return Err(UcError::invalid_argument(
+            "version_id is for READ or PATH_READ only",
+        ));
+    }
+    if v.is_empty() || v.len() > 1024 || !v.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(UcError::invalid_argument(
+            "version_id must be 1 to 1024 printable ASCII characters",
+        ));
+    }
+    Ok(())
 }
 
 /// The PATH_* operations are for temporary-path-credentials only.
@@ -294,5 +320,6 @@ async fn build_ctx(
         credential_json,
         role_arn,
         external_id,
+        version_id: None,
     })
 }

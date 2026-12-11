@@ -31,4 +31,7 @@ pub struct CredentialContext {
     pub role_arn: Option<String>,
     /// External ID for AWS AssumeRole
     pub external_id: Option<String>,
+    /// For a read, the object version a presigned URL is signed for
+    /// (`versionId`); `None` signs for the current version.
+    pub version_id: Option<String>,
 }

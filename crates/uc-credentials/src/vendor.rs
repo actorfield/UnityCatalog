@@ -145,7 +145,14 @@ fn make_cache_key(ctx: &CredentialContext) -> String {
     // don't differ by operation in this implementation, but the presigned `url`
     // does (PUT vs GET) -- without this, a READ request for a path previously
     // vended as ReadWrite would incorrectly be served a cached write-style URL.
-    format!("{}::{}::{:?}", role, locs.join(","), ctx.operation)
+    // The version too: a presigned URL is signed for one.
+    format!(
+        "{}::{}::{:?}::{}",
+        role,
+        locs.join(","),
+        ctx.operation,
+        ctx.version_id.as_deref().unwrap_or("")
+    )
 }
 
 /// Parse expiry from the credential: the AWS `expiration` (RFC3339 string) if
@@ -478,6 +485,7 @@ async fn presign_s3_url(
             .get_object()
             .bucket(bucket)
             .key(key)
+            .set_version_id(ctx.version_id.clone())
             .presigned(presign_config)
             .await
             .ok()?;
@@ -507,6 +515,7 @@ mod tests {
             credential_json: None,
             role_arn: None,
             external_id: None,
+            version_id: None,
         }
     }
 
@@ -781,6 +790,18 @@ mod tests {
     // ── make_cache_key ────────────────────────────────────────────────────────
 
     #[test]
+    fn cache_key_tells_object_versions_apart() {
+        let mut a = local_ctx("s3://b/v/doc");
+        a.role_arn = Some("arn:aws:iam::1:role/r".into());
+        let mut b = a.clone();
+        b.version_id = Some("v1".into());
+        let mut c = a.clone();
+        c.version_id = Some("v2".into());
+        assert_ne!(make_cache_key(&a), make_cache_key(&b));
+        assert_ne!(make_cache_key(&b), make_cache_key(&c));
+    }
+
+    #[test]
     fn cache_key_sorts_locations() {
         let ctx1 = CredentialContext {
             scheme: UriScheme::S3,
@@ -790,6 +811,7 @@ mod tests {
             credential_json: None,
             role_arn: Some("arn:aws:iam::123:role/MyRole".to_string()),
             external_id: None,
+            version_id: None,
         };
         let ctx2 = CredentialContext {
             scheme: UriScheme::S3,
@@ -799,6 +821,7 @@ mod tests {
             credential_json: None,
             role_arn: Some("arn:aws:iam::123:role/MyRole".to_string()),
             external_id: None,
+            version_id: None,
         };
         // Same key regardless of location order — cache must be order-independent
         assert_eq!(make_cache_key(&ctx1), make_cache_key(&ctx2));
@@ -814,6 +837,7 @@ mod tests {
             credential_json: None,
             role_arn: Some("role-a".to_string()),
             external_id: None,
+            version_id: None,
         };
         let ctx2 = CredentialContext {
             role_arn: Some("role-b".to_string()),
@@ -836,6 +860,7 @@ mod tests {
             credential_json: None,
             role_arn: Some("role-a".to_string()),
             external_id: None,
+            version_id: None,
         };
         let ctx2 = CredentialContext {
             operation: CredentialOperation::ReadWrite,
@@ -854,6 +879,7 @@ mod tests {
             credential_json: None,
             role_arn: None,
             external_id: None,
+            version_id: None,
         };
         let key = make_cache_key(&ctx);
         assert!(key.starts_with("::"), "no role → key starts with '::'");

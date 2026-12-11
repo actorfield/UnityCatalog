@@ -223,6 +223,11 @@ on its own, register it as a **file object**:
 
 - **Reading.** Every read set, `READ` and `READ_WRITE` included, has
   `GetObjectVersion`: a holder can read an older version by `versionId`.
+- **Presigned URLs for a version.** `POST /temporary-path-credentials` takes
+  an optional `version_id` with `READ` or `PATH_READ`: the presigned URL is
+  signed for that version, since a `versionId` added to a signed URL breaks
+  its signature. Access is checked as for the object itself. Writes refuse it
+  (400), as does an id that isn't 1 to 1024 printable ASCII characters.
 - **Removing history** is a separate path operation, `PATH_MANAGE_VERSIONS`
   on `POST /temporary-path-credentials`. It needs `OWNER` of the table,
   volume, model or function holding the path: direct, or from its schema,

@@ -917,6 +917,10 @@ pub struct GenerateTemporaryModelVersionCredential {
 pub struct GenerateTemporaryPathCredential {
     pub url: String,
     pub operation: CredentialOperation,
+    /// A read's object version (`versionId`): the presigned URL is signed for
+    /// it. Not for writes. The credentials themselves are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
 }
 
 // ── Staging Tables ────────────────────────────────────────────────────────────
