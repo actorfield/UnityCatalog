@@ -24,6 +24,10 @@ pub trait Authorizer: Send + Sync {
     /// Whether `principal`, or a group it is in, holds OWNER on `resource` or
     /// on one of its ancestors. The same under every [`AuthzModel`].
     async fn owns(&self, principal: Uuid, resource: Uuid) -> Result<bool, UcError>;
+    /// A copy in memory of every grant, membership and object link, matched
+    /// under `model`: to see what another model would answer. `None` when
+    /// there is no policy (authorization off).
+    async fn under_model(&self, model: AuthzModel) -> Result<Option<Arc<dyn Authorizer>>, UcError>;
     async fn grant(
         &self,
         principal: Uuid,
@@ -259,6 +263,29 @@ impl Authorizer for UcAuthorizer {
             }));
         }
         Ok(false)
+    }
+
+    async fn under_model(&self, model: AuthzModel) -> Result<Option<Arc<dyn Authorizer>>, UcError> {
+        let copy = Self::new_in_memory(model).await?;
+        {
+            let source = self.enforcer.read().await;
+            let mut target = copy.enforcer.write().await;
+            let failed = |e: casbin::Error| {
+                UcError::new(ErrorCode::Internal, format!("Casbin copy failed: {e}"))
+            };
+            target
+                .add_policies(source.get_policy())
+                .await
+                .map_err(failed)?;
+            // `g3` is seeded by `new_in_memory`.
+            for kind in ["g", "g2"] {
+                target
+                    .add_named_grouping_policies(kind, source.get_named_grouping_policy(kind))
+                    .await
+                    .map_err(failed)?;
+            }
+        }
+        Ok(Some(Arc::new(copy)))
     }
 
     async fn authorize_any(
@@ -530,6 +557,9 @@ impl Authorizer for AllowingAuthorizer {
     }
     async fn owns(&self, _p: Uuid, _r: Uuid) -> Result<bool, UcError> {
         Ok(true)
+    }
+    async fn under_model(&self, _m: AuthzModel) -> Result<Option<Arc<dyn Authorizer>>, UcError> {
+        Ok(None)
     }
     async fn grant(&self, _p: Uuid, _r: Uuid, _priv: Privilege) -> Result<(), UcError> {
         Ok(())
@@ -1138,6 +1168,38 @@ mod tests {
             assert!(auth.owns(member, schema).await.unwrap(), "{model:?}");
             assert!(auth.owns(member, table).await.unwrap(), "{model:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn under_model_copies_the_policy_into_the_other_model() {
+        let (auth, _, schema, table) = hierarchy(AuthzModel::Cascade).await;
+        let (group, ann) = (Uuid::now_v7(), Uuid::now_v7());
+        auth.grant(group, schema, Privilege::Owner).await.unwrap();
+        auth.add_member(group, ann).await.unwrap();
+        assert!(auth.authorize(ann, table, Privilege::Select).await.unwrap());
+
+        let upstream = auth
+            .under_model(AuthzModel::Upstream)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(upstream
+            .authorize(ann, schema, Privilege::Select)
+            .await
+            .unwrap());
+        assert!(!upstream
+            .authorize(ann, table, Privilege::Select)
+            .await
+            .unwrap());
+        assert!(upstream.owns(ann, table).await.unwrap());
+        // A copy: changing it leaves the original alone.
+        upstream.remove_member(group, ann).await.unwrap();
+        assert!(auth.authorize(ann, table, Privilege::Select).await.unwrap());
+        assert!(AllowingAuthorizer
+            .under_model(AuthzModel::Upstream)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[test]

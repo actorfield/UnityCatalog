@@ -228,6 +228,7 @@ const ROUTES: &[Route] = &[
         "/api/1.0/unity-control/auth/logout",
         Open("acts on the caller's own session"),
     ),
+    r("GET", "/api/1.0/unity-control/authz/upstream-check", Denied),
     r("POST", "/api/1.0/unity-control/scim2/Users", Denied),
     r("GET", "/api/1.0/unity-control/scim2/Users", Denied),
     r("GET", "/api/1.0/unity-control/scim2/Users/:id", Denied),

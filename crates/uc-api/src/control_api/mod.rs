@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod authz_check;
 pub mod scim2;
 pub mod scim_groups;
 
@@ -12,6 +13,10 @@ use axum::{
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/1.0/unity-control/auth/logout", post(auth::logout))
+        .route(
+            "/api/1.0/unity-control/authz/upstream-check",
+            get(authz_check::upstream_check),
+        )
         .route(
             "/api/1.0/unity-control/scim2/Users",
             post(scim2::create_user).get(scim2::list_users),

@@ -503,3 +503,73 @@ async fn path_credentials_follow_the_securable_credentials() {
         assert!(vended(&path(USER).await));
     }
 }
+
+// ── The lost-access check ────────────────────────────────────────────────────
+
+const CHECK: &str = "/api/1.0/unity-control/authz/upstream-check";
+
+/// The check's losses for `sub`, as `TYPE full_name ACTION`.
+fn losses(report: &Value, sub: &str) -> Vec<String> {
+    report["principals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["principal"] == json!(sub))
+        .flat_map(|p| p["losses"].as_array().unwrap().iter())
+        .map(|l| {
+            format!(
+                "{} {} {}",
+                l["securable_type"].as_str().unwrap(),
+                l["full_name"].as_str().unwrap(),
+                l["action"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_check_lists_who_would_lose_access_and_to_what() {
+    // It compares the models whichever one the server runs.
+    for model in MODELS {
+        let rbac = setup(model).await;
+        // SELECT without usage; and with it, an explicit grant that keeps.
+        grant(&rbac, USER, "tables", "c.s.t", Privilege::Select).await;
+        grant(&rbac, "reader", "tables", "c.s.t", Privilege::Select).await;
+        rbac.grant_usage("reader", "c", "s").await;
+
+        let report = ok(rbac.call(ADMIN, "GET", CHECK, None).await);
+        assert_eq!(
+            losses(&report, USER),
+            ["TABLE c.s.t GET", "TABLE c.s.t READ_DATA"],
+            "{report}"
+        );
+        assert!(losses(&report, "reader").is_empty(), "{report}");
+        // OWNER of the catalog keeps metadata but loses every object's data.
+        let cat_owner = losses(&report, CAT_OWNER);
+        for lost in [
+            "TABLE c.s.t READ_DATA",
+            "VOLUME c.s.v WRITE_DATA",
+            "REGISTERED_MODEL c.s.m WRITE_DATA",
+        ] {
+            assert!(cat_owner.contains(&lost.to_string()), "{lost}: {report}");
+        }
+        assert!(!cat_owner.iter().any(|l| l.ends_with(" GET")), "{report}");
+        // OWNER of the schema, without USE_CATALOG, loses metadata too.
+        let schema_owner = losses(&report, SCHEMA_OWNER);
+        for lost in ["SCHEMA c.s UPDATE", "TABLE c.s.t GET", "TABLE c.s.t DELETE"] {
+            assert!(schema_owner.contains(&lost.to_string()), "{lost}: {report}");
+        }
+
+        // Granting what the losses name clears them.
+        rbac.grant_usage(USER, "c", "s").await;
+        let report = ok(rbac.call(ADMIN, "GET", CHECK, None).await);
+        assert!(losses(&report, USER).is_empty(), "{report}");
+    }
+}
+
+#[tokio::test]
+async fn the_check_is_for_a_metastore_admin() {
+    let rbac = setup(AuthzModel::Cascade).await;
+    let (s, b) = rbac.call(CAT_OWNER, "GET", CHECK, None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+}
