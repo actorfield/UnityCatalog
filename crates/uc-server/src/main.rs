@@ -94,11 +94,14 @@ struct Args {
     #[arg(long, env = "OPERATOR_EXTERNAL_ID", value_delimiter = ',')]
     operator_external_id: Vec<String>,
 
-    /// How grants are matched: `cascade` (default), where every grant, OWNER
-    /// included, covers the object's descendants; or `upstream`, where OWNER
-    /// covers its own object only, as upstream Unity Catalog. Not to be turned
-    /// on until actorfield/UnityCatalog#21 is complete; until then both
-    /// answer every request alike.
+    /// How grants are checked: `cascade` (default), where every grant, OWNER
+    /// included, covers the object's descendants and no usage grants are
+    /// needed; or `upstream`, as upstream Unity Catalog, which denies more:
+    /// USE_CATALOG / USE_SCHEMA above any object privilege, OWNER on its own
+    /// object only, and credentials only with a privilege on the object
+    /// itself. Before switching, have a metastore admin call
+    /// `GET /api/1.0/unity-control/authz/upstream-check`, which lists who
+    /// would lose access, and grant what it names.
     #[arg(long, env = "UC_AUTHZ_MODEL", default_value = "cascade")]
     authz_model: AuthzModel,
 
