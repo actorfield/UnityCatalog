@@ -212,10 +212,19 @@ pub async fn list(
     } else {
         rows.iter().map(|r| r.id).collect()
     };
-    let mut tables: Vec<_> = rows
+    let rows: Vec<_> = rows
         .into_iter()
         .filter(|r| visible_ids.contains(&r.id))
-        .map(|r| to_table_info(r, &params.catalog_name, &params.schema_name, None, None))
+        .collect();
+    // As `get` shows them, read for the whole page at once.
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    let mut props = property::get_for_entities(&state.pool, &ids, "table").await?;
+    let mut tables: Vec<_> = rows
+        .into_iter()
+        .map(|r| {
+            let p = props.remove(&r.id);
+            to_table_info(r, &params.catalog_name, &params.schema_name, None, p)
+        })
         .collect();
     for t in &mut tables {
         name_principals(&state, t).await?;

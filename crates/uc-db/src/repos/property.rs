@@ -33,6 +33,29 @@ pub async fn get_for_entity(
     Ok(out)
 }
 
+/// [`get_for_entity`] for each of `entity_ids`, from one snapshot: a list
+/// page shows each entry's properties without a read per entry. Every id is
+/// in the result, with an empty map when it has none.
+pub async fn get_for_entities(
+    store: &Store,
+    entity_ids: &[Uuid],
+    entity_type: &str,
+) -> Result<HashMap<Uuid, HashMap<String, String>>, UcError> {
+    let snap = store.snapshot().await;
+    let mut out = HashMap::with_capacity(entity_ids.len());
+    for &entity_id in entity_ids {
+        let mut props = HashMap::new();
+        for id in snap.ids_under_prefix(EntityKind::Property, &prefix(entity_id, entity_type)) {
+            if let Some(v) = snap.get(EntityKind::Property, id) {
+                let row = row_of(v)?;
+                props.insert(row.property_key, row.property_value);
+            }
+        }
+        out.insert(entity_id, props);
+    }
+    Ok(out)
+}
+
 /// Replace an entity's whole property set.
 ///
 /// The SQL version documents itself as "must be called inside a transaction" —
