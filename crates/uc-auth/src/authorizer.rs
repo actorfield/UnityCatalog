@@ -243,7 +243,14 @@ impl Authorizer for UcAuthorizer {
 
     async fn owns(&self, principal: Uuid, resource: Uuid) -> Result<bool, UcError> {
         let enforcer = self.enforcer.read().await;
-        let links = enforcer.get_named_grouping_policy("g2");
+        // The `g2` rows by reference: `get_named_grouping_policy` copies them
+        // all, and this runs for every denied check under the upstream model.
+        let links = enforcer
+            .get_model()
+            .get_model()
+            .get("g")
+            .and_then(|groupings| groupings.get("g2"))
+            .map(|g2| g2.get_policy());
         // The object, then each ancestor through its `g2` row [child, parent].
         // OWNER is asked of each one exactly, so the cascade model, which
         // would answer on the first, and the upstream model agree.
@@ -257,10 +264,15 @@ impl Authorizer for UcAuthorizer {
             if enforce(&enforcer, principal, object, &Privilege::Owner)? {
                 return Ok(true);
             }
-            pending.extend(links.iter().filter_map(|row| match row.as_slice() {
-                [child, parent, ..] if child == object => Some(parent.as_str()),
-                _ => None,
-            }));
+            pending.extend(
+                links
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|row| match row.as_slice() {
+                        [child, parent, ..] if child == object => Some(parent.as_str()),
+                        _ => None,
+                    }),
+            );
         }
         Ok(false)
     }
