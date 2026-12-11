@@ -578,7 +578,17 @@ fn request(template: &str, method: &str, ids: &Value) -> (String, Option<Value>)
 
 #[tokio::test]
 async fn an_ungranted_caller_is_refused() {
-    let rbac = RbacApp::new().await;
+    ungranted_caller_is_refused(AuthzModel::Cascade).await;
+}
+
+/// Until #21 is complete the upstream model must refuse exactly the same.
+#[tokio::test]
+async fn an_ungranted_caller_is_refused_under_the_upstream_model() {
+    ungranted_caller_is_refused(AuthzModel::Upstream).await;
+}
+
+async fn ungranted_caller_is_refused(model: AuthzModel) {
+    let rbac = RbacApp::with_model(model).await;
     let ids = setup(&rbac).await;
     let mut failures = Vec::new();
     for route in ROUTES {

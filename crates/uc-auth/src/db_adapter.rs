@@ -206,7 +206,7 @@ mod tests {
         clippy::indexing_slicing
     )]
 
-    use crate::{Authorizer, UcAuthorizer};
+    use crate::{Authorizer, AuthzModel, UcAuthorizer};
     use uc_db::AnyPool;
     use uc_types::Privilege;
     use uuid::Uuid;
@@ -227,7 +227,9 @@ mod tests {
         let resource = Uuid::now_v7();
 
         // First "run" — grant Owner
-        let auth1 = UcAuthorizer::new_with_db(pool.clone()).await.unwrap();
+        let auth1 = UcAuthorizer::new_with_db(pool.clone(), AuthzModel::Cascade)
+            .await
+            .unwrap();
         auth1
             .grant(principal, resource, Privilege::Owner)
             .await
@@ -238,7 +240,9 @@ mod tests {
             .unwrap());
 
         // Simulate restart — new authorizer, same DB
-        let auth2 = UcAuthorizer::new_with_db(pool.clone()).await.unwrap();
+        let auth2 = UcAuthorizer::new_with_db(pool.clone(), AuthzModel::Cascade)
+            .await
+            .unwrap();
         assert!(
             auth2
                 .authorize(principal, resource, Privilege::Owner)
@@ -255,14 +259,18 @@ mod tests {
         let admin = Uuid::now_v7();
         let metastore = Uuid::now_v7();
 
-        let auth1 = UcAuthorizer::new_with_db(pool.clone()).await.unwrap();
+        let auth1 = UcAuthorizer::new_with_db(pool.clone(), AuthzModel::Cascade)
+            .await
+            .unwrap();
         auth1
             .grant(admin, metastore, Privilege::Owner)
             .await
             .unwrap();
 
         // Simulate restart
-        let auth2 = UcAuthorizer::new_with_db(pool.clone()).await.unwrap();
+        let auth2 = UcAuthorizer::new_with_db(pool.clone(), AuthzModel::Cascade)
+            .await
+            .unwrap();
         let allowed = auth2
             .authorize_any(
                 admin,
@@ -291,14 +299,18 @@ mod tests {
         let principal = Uuid::now_v7();
         let catalog = Uuid::now_v7();
 
-        let auth1 = UcAuthorizer::new_with_db(pool.clone()).await.unwrap();
+        let auth1 = UcAuthorizer::new_with_db(pool.clone(), AuthzModel::Cascade)
+            .await
+            .unwrap();
         auth1
             .grant(principal, catalog, Privilege::Owner)
             .await
             .unwrap();
 
         // Simulate restart — fresh enforcer loads g/g2/g3 from the same DB.
-        let auth2 = UcAuthorizer::new_with_db(pool.clone()).await.unwrap();
+        let auth2 = UcAuthorizer::new_with_db(pool.clone(), AuthzModel::Cascade)
+            .await
+            .unwrap();
         for req in [
             Privilege::CreateSchema,
             Privilege::CreateTable,
@@ -328,7 +340,9 @@ mod tests {
         let catalog = Uuid::now_v7();
         let schema = Uuid::now_v7();
 
-        let auth1 = UcAuthorizer::new_with_db(pool.clone()).await.unwrap();
+        let auth1 = UcAuthorizer::new_with_db(pool.clone(), AuthzModel::Cascade)
+            .await
+            .unwrap();
         auth1
             .grant(principal, catalog, Privilege::Owner)
             .await
@@ -339,7 +353,9 @@ mod tests {
         auth1.force_save_policy().await.unwrap();
 
         // Reload from the snapshot and verify both hierarchies survived.
-        let auth2 = UcAuthorizer::new_with_db(pool.clone()).await.unwrap();
+        let auth2 = UcAuthorizer::new_with_db(pool.clone(), AuthzModel::Cascade)
+            .await
+            .unwrap();
         assert!(
             auth2
                 .authorize(principal, catalog, Privilege::CreateSchema)
@@ -364,7 +380,9 @@ mod tests {
         let (user, other) = (Uuid::now_v7(), Uuid::now_v7());
         let (schema, table, kept) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
 
-        let auth1 = UcAuthorizer::new_with_db(pool.clone()).await.unwrap();
+        let auth1 = UcAuthorizer::new_with_db(pool.clone(), AuthzModel::Cascade)
+            .await
+            .unwrap();
         auth1.add_hierarchy_child(schema, table).await.unwrap();
         auth1.add_hierarchy_child(schema, kept).await.unwrap();
         auth1.grant(user, schema, Privilege::Select).await.unwrap();
@@ -374,7 +392,9 @@ mod tests {
         auth1.remove_grants_on_resource(table).await.unwrap();
         auth1.remove_hierarchy_children(table).await.unwrap();
 
-        let auth2 = UcAuthorizer::new_with_db(pool.clone()).await.unwrap();
+        let auth2 = UcAuthorizer::new_with_db(pool.clone(), AuthzModel::Cascade)
+            .await
+            .unwrap();
         assert!(auth2
             .list_grants_on_resource(table)
             .await

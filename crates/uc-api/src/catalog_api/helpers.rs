@@ -1,5 +1,5 @@
 use crate::state::AppState;
-use uc_auth::UcClaims;
+use uc_auth::{AuthzModel, UcClaims};
 use uc_db::repos::{group, user};
 use uc_errors::UcError;
 use uc_types::Privilege;
@@ -50,6 +50,37 @@ pub async fn get_user(
         .ok_or_else(|| UcError::unauthenticated("User not found"))
 }
 
+/// Whether `principal` holds one of `privileges` on `resource`, directly or
+/// through the hierarchy, or owns `resource` or an ancestor of it. Every
+/// privilege check that should still pass a parent's owner goes through here.
+pub async fn holds_any(
+    state: &AppState,
+    principal: Uuid,
+    resource: Uuid,
+    privileges: &[Privilege],
+) -> Result<bool, UcError> {
+    Ok(state
+        .authorizer
+        .authorize_any(principal, resource, privileges)
+        .await?
+        || owner_beyond_model(state, principal, resource).await?)
+}
+
+/// For a privilege check `authorize` just denied: whether the caller owns
+/// `resource` through an ancestor, which the model left out. The cascade model
+/// counts an ancestor's OWNER grant itself, so only the upstream model, where
+/// OWNER covers its own object, asks [`uc_auth::Authorizer::owns`].
+async fn owner_beyond_model(
+    state: &AppState,
+    principal: Uuid,
+    resource: Uuid,
+) -> Result<bool, UcError> {
+    match state.authz_model {
+        AuthzModel::Cascade => Ok(false),
+        AuthzModel::Upstream => state.authorizer.owns(principal, resource).await,
+    }
+}
+
 /// Require a single privilege on a resource. OWNER and ALL_PRIVILEGES are
 /// implied centrally by the casbin privilege hierarchy, so callers pass only the
 /// specific privilege they need -- no more `[Owner, X]` lists.
@@ -59,17 +90,7 @@ pub async fn require(
     resource: Uuid,
     privilege: Privilege,
 ) -> Result<(), UcError> {
-    if !state
-        .authorizer
-        .authorize(principal, resource, privilege)
-        .await?
-    {
-        return Err(UcError::permission_denied(format!(
-            "Insufficient privileges on {}",
-            resource
-        )));
-    }
-    Ok(())
+    require_any(state, principal, resource, &[privilege]).await
 }
 
 /// Require any one of several privileges on a resource, e.g. `[Owner, Manage]`.
@@ -79,11 +100,7 @@ pub async fn require_any(
     resource: Uuid,
     privileges: &[Privilege],
 ) -> Result<(), UcError> {
-    if !state
-        .authorizer
-        .authorize_any(principal, resource, privileges)
-        .await?
-    {
+    if !holds_any(state, principal, resource, privileges).await? {
         return Err(UcError::permission_denied(format!(
             "Insufficient privileges on {}",
             resource
@@ -322,12 +339,7 @@ pub async fn check_owner_transfer(
         .authorizer
         .authorize(caller.id, state.metastore_id, Privilege::Owner)
         .await?;
-    if !is_admin
-        && !state
-            .authorizer
-            .authorize(caller.id, resource, Privilege::Owner)
-            .await?
-    {
+    if !is_admin && !state.authorizer.owns(caller.id, resource).await? {
         return Err(UcError::permission_denied(
             "OWNER privilege required to change the owner",
         ));
@@ -381,14 +393,8 @@ pub async fn require_caller(
         return Ok(());
     }
     let user = get_user(state, claims).await?;
-    for privilege in privileges {
-        if state
-            .authorizer
-            .authorize(user.id, resource, privilege.clone())
-            .await?
-        {
-            return Ok(());
-        }
+    if holds_any(state, user.id, resource, privileges).await? {
+        return Ok(());
     }
     let names: Vec<&str> = privileges.iter().map(Privilege::as_casbin_str).collect();
     Err(UcError::permission_denied(format!(
@@ -570,11 +576,7 @@ pub async fn filter_visible(
     for (id, _) in resource_ids {
         // OWNER is implied by the privilege hierarchy, so the view privilege
         // (e.g. SELECT / READ_VOLUME) or MANAGE is enough to make it visible.
-        if state
-            .authorizer
-            .authorize_any(principal, id, &view_privileges(view_priv.clone()))
-            .await?
-        {
+        if holds_any(state, principal, id, &view_privileges(view_priv.clone())).await? {
             visible.push(id);
         }
     }
@@ -594,7 +596,7 @@ pub async fn can_write_volume(
             .authorize(user_id, volume_id, privilege)
             .await?
         {
-            return Ok(false);
+            return owner_beyond_model(state, user_id, volume_id).await;
         }
     }
     Ok(true)

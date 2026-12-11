@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use uc_auth::{Authorizer, OidcConfig};
+use uc_auth::{Authorizer, AuthzModel, OidcConfig};
 use uc_credentials::CloudCredentialVendor;
 use uc_db::AnyPool;
 use uuid::Uuid;
@@ -22,6 +22,9 @@ pub struct AppState {
     /// The `external_language` values a function may name besides `SQL`.
     /// Empty: any, as upstream.
     pub function_runtimes: Arc<[String]>,
+    /// The casbin model `authorizer` was built with, for checks that differ
+    /// between the models.
+    pub authz_model: AuthzModel,
 }
 
 impl AppState {
@@ -46,11 +49,17 @@ impl AppState {
             oidc_config,
             limits: Arc::new(Limits::default()),
             function_runtimes: Arc::from(Vec::new()),
+            authz_model: AuthzModel::default(),
         }
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = Arc::new(limits);
+        self
+    }
+
+    pub fn with_authz_model(mut self, model: AuthzModel) -> Self {
+        self.authz_model = model;
         self
     }
 

@@ -160,13 +160,10 @@ pub async fn update(
 ) -> Result<Json<CatalogInfo>, UcError> {
     let existing = catalog::get_by_name(&state.pool, &name).await?;
 
-    // Auth: OWNER on this catalog
+    // Auth: OWNER on this catalog, or the metastore
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
-        let allowed = state
-            .authorizer
-            .authorize(user.id, existing.id, Privilege::Owner)
-            .await?;
+        let allowed = state.authorizer.owns(user.id, existing.id).await?;
         if !allowed {
             return Err(UcError::permission_denied(
                 "OWNER privilege required on catalog",
@@ -227,10 +224,7 @@ pub async fn delete(
 
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
-        let allowed = state
-            .authorizer
-            .authorize(user.id, existing.id, Privilege::Owner)
-            .await?;
+        let allowed = state.authorizer.owns(user.id, existing.id).await?;
         if !allowed {
             return Err(UcError::permission_denied(
                 "OWNER privilege required on catalog",

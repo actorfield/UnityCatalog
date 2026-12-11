@@ -1,5 +1,5 @@
 use crate::{
-    catalog_api::helpers::{can_write_volume, get_user, require_caller},
+    catalog_api::helpers::{can_write_volume, get_user, holds_any, require_caller},
     catalog_api::locations::{authorize_path, validate_location, PathAccess, PathGrant},
     state::AppState,
 };
@@ -30,11 +30,7 @@ pub async fn table_credentials(
             uc_openapi::catalog::CredentialOperation::Read => Privilege::Select,
             _ => Privilege::Modify,
         };
-        if !state
-            .authorizer
-            .authorize(user.id, table.id, priv_needed)
-            .await?
-        {
+        if !holds_any(&state, user.id, table.id, &[priv_needed]).await? {
             return Err(UcError::permission_denied(
                 "Insufficient privileges on table",
             ));
@@ -64,10 +60,7 @@ pub async fn volume_credentials(
         let user = get_user(&state, &claims).await?;
         let allowed = match req.operation {
             uc_openapi::catalog::CredentialOperation::ReadVolume => {
-                state
-                    .authorizer
-                    .authorize(user.id, volume.id, Privilege::ReadVolume)
-                    .await?
+                holds_any(&state, user.id, volume.id, &[Privilege::ReadVolume]).await?
             }
             // READ_VOLUME and WRITE_VOLUME (or OWNER, which implies both).
             _ => can_write_volume(&state, user.id, volume.id).await?,
@@ -111,11 +104,7 @@ pub async fn function_credentials(
     };
     if state.auth_enabled {
         let user = get_user(&state, &claims).await?;
-        if !state
-            .authorizer
-            .authorize_any(user.id, function.id, needed)
-            .await?
-        {
+        if !holds_any(&state, user.id, function.id, needed).await? {
             return Err(UcError::permission_denied(
                 "Insufficient privileges on function",
             ));

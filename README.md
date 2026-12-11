@@ -135,6 +135,14 @@ Iceberg REST catalog (`/api/2.1/unity-catalog/iceberg/*`).
 
 RBAC uses [Casbin](https://casbin.org/) with a hierarchical model: Metastore → Catalog → Schema → Table/Volume/Function/Model.
 
+`--authz-model` (env `UC_AUTHZ_MODEL`) picks how grants match. `cascade`, the
+default, lets every grant, OWNER included, cover the object's descendants.
+`upstream` matches upstream Unity Catalog: OWNER covers only its own object.
+For now the two answer every request alike, because an owner of a parent still
+passes each check. Once actorfield/UnityCatalog#21 is complete, `upstream` will
+deny more (the `USE_CATALOG` / `USE_SCHEMA` gates, and table credentials only
+with a privilege on the table). Don't enable it before then.
+
 ## Groups
 
 Flat groups of users, managed through SCIM at
@@ -335,6 +343,8 @@ itself.
 --function-runtimes       Runtimes a function may name as external_language,
                           besides SQL (comma-separated; env
                           UC_FUNCTION_RUNTIMES). Unset: any.
+--authz-model             cascade (default) or upstream; see Authentication
+                          (env UC_AUTHZ_MODEL)
 ```
 
 ## Development

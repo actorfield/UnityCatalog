@@ -23,6 +23,7 @@ use uc_api::{
     catalog_api, control_api, delta_api, limits::Limits, middleware::auth_middleware,
     state::AppState,
 };
+pub use uc_auth::AuthzModel;
 use uc_auth::{AllowingAuthorizer, OidcConfig};
 use uc_credentials::CloudCredentialVendor;
 use uc_db::{store::memory::MemoryLog, AnyPool};
@@ -273,7 +274,16 @@ const RBAC_ISSUER: &str = "https://issuer.rbac.test";
 pub const ADMIN: &str = "admin";
 
 impl RbacApp {
+    /// Under the model `UC_TEST_AUTHZ_MODEL` names, else the default. CI runs
+    /// the suites under each model: until #21 lands they must answer alike.
     pub async fn new() -> Self {
+        let model = std::env::var("UC_TEST_AUTHZ_MODEL").map_or(AuthzModel::default(), |m| {
+            m.parse().expect("UC_TEST_AUTHZ_MODEL")
+        });
+        Self::with_model(model).await
+    }
+
+    pub async fn with_model(model: AuthzModel) -> Self {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
         let pool = AnyPool::open(Arc::new(MemoryLog::new()))
             .await
@@ -282,7 +292,7 @@ impl RbacApp {
             .await
             .expect("metastore init");
         let authorizer = Arc::new(
-            uc_auth::UcAuthorizer::new_in_memory()
+            uc_auth::UcAuthorizer::new_in_memory(model)
                 .await
                 .expect("authorizer"),
         );
@@ -313,7 +323,8 @@ impl RbacApp {
             true,
             config_dir,
             Some(oidc),
-        );
+        )
+        .with_authz_model(model);
         let vendor = state.credential_vendor.clone();
         // Exactly what the server serves.
         let app = uc_api::api_router(state);

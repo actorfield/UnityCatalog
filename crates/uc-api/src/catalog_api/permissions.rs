@@ -186,15 +186,12 @@ pub async fn update(
     if state.auth_enabled {
         let caller = get_user(&state, &claims).await?;
         // An OWNER may manage a securable's grants (Databricks delegation:
-        // "only the owner can grant"). OWNER cascades through the object
-        // hierarchy, so a catalog/schema owner can grant on children. Metastore
+        // "only the owner can grant"). Ownership of an ancestor counts, so a
+        // catalog/schema owner can grant on children. Metastore
         // admins (OWNER on the metastore) may manage grants on ANY securable --
         // an explicit override, since top-level securables like external
         // locations / storage credentials are not linked to the metastore in g2.
-        let is_owner = state
-            .authorizer
-            .authorize(caller.id, resource_id, Privilege::Owner)
-            .await?;
+        let is_owner = state.authorizer.owns(caller.id, resource_id).await?;
         let is_metastore_admin = state
             .authorizer
             .authorize(caller.id, state.metastore_id, Privilege::Owner)

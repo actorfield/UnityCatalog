@@ -175,7 +175,7 @@ pub async fn list(
     let mut files = Vec::with_capacity(rows.len());
     for r in rows {
         if let Some(user) = caller {
-            if !state.authorizer.authorize_any(user, r.id, &VIEW).await? {
+            if !holds_any(&state, user, r.id, &VIEW).await? {
                 continue;
             }
         }

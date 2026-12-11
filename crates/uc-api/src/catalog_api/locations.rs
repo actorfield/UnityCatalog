@@ -14,7 +14,7 @@ use uc_errors::{ErrorCode, UcError};
 use uc_types::Privilege;
 use uuid::Uuid;
 
-use super::helpers::get_user;
+use super::helpers::{get_user, holds_any};
 use crate::state::AppState;
 
 /// What the location is for, which decides the privilege needed on the
@@ -168,7 +168,7 @@ enum Need {
 impl Need {
     async fn met(&self, state: &AppState, user_id: Uuid, id: Uuid) -> Result<bool, UcError> {
         match self {
-            Self::Any(p) => state.authorizer.authorize_any(user_id, id, p).await,
+            Self::Any(p) => holds_any(state, user_id, id, p).await,
             Self::VolumeWrite => super::helpers::can_write_volume(state, user_id, id).await,
         }
     }
@@ -359,11 +359,7 @@ async fn manage_versions(
             holder.kind, holder.url
         )));
     }
-    if state
-        .authorizer
-        .authorize(user_id, holder.id, Privilege::Owner)
-        .await?
-    {
+    if state.authorizer.owns(user_id, holder.id).await? {
         Ok(PathGrant::Securable)
     } else {
         Err(UcError::permission_denied(format!(
@@ -398,11 +394,7 @@ async fn file_grant_allows(
         &[Privilege::ReadFiles]
     };
     for p in needed {
-        if !state
-            .authorizer
-            .authorize(user_id, file.id, p.clone())
-            .await?
-        {
+        if !holds_any(state, user_id, file.id, std::slice::from_ref(p)).await? {
             return Ok(false);
         }
     }
