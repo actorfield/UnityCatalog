@@ -22,7 +22,8 @@ use uc_types::Privilege;
 use uuid::Uuid;
 
 /// What creating (or renaming into) a model in a schema accepts upstream.
-const MODEL_CREATORS: &[Privilege] = &[Privilege::CreateModel, Privilege::CreateFunction];
+pub(crate) const MODEL_CREATORS: &[Privilege] =
+    &[Privilege::CreateModel, Privilege::CreateFunction];
 
 #[derive(serde::Deserialize)]
 pub struct ListModelsParams {

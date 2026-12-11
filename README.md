@@ -179,10 +179,12 @@ allows and `upstream` would deny. An empty `principals` list means nobody loses
 access. The actions are:
 
 - catalogs: `GET`, `UPDATE`, `CREATE_SCHEMA`
-- schemas: `GET`, `UPDATE`, `CREATE_TABLE` (staging tables too),
+- schemas: `GET`, `UPDATE`, `RENAME`, `CREATE_TABLE` (staging tables too),
   `CREATE_VOLUME`, `CREATE_FUNCTION`, `CREATE_MODEL`
 - tables, volumes, functions and registered models: `GET`, `DELETE`,
-  `READ_DATA`, `WRITE_DATA`
+  `READ_DATA`, `WRITE_DATA`, `MANAGE_VERSIONS` (`PATH_MANAGE_VERSIONS`), and
+  for volumes and registered models `RENAME` (which under `upstream` also
+  needs the create privilege on the schema)
 - file objects (`FILE`, named `<volume>/<path>`): `GET`, `DELETE`,
   `READ_DATA`, `WRITE_DATA` through a grant on the object
 - external locations: `GET`

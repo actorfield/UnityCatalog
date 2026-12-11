@@ -11,6 +11,7 @@
 //! operator to run once, not a hot path.
 
 use crate::catalog_api::helpers::{holds_any, principal_name, require_metastore_admin};
+use crate::catalog_api::models::MODEL_CREATORS;
 use crate::catalog_api::upstream::{self, Check, Place};
 use crate::state::AppState;
 use axum::{extract::State, Extension, Json};
@@ -60,6 +61,8 @@ struct Action {
     name: &'static str,
     own: Need,
     upstream: Check<'static>,
+    /// A second expression the upstream model asks as well: a rename's.
+    also: Option<Check<'static>>,
 }
 
 const fn action(name: &'static str, own: Need, upstream: Check<'static>) -> Action {
@@ -67,6 +70,18 @@ const fn action(name: &'static str, own: Need, upstream: Check<'static>) -> Acti
         name,
         own,
         upstream,
+        also: None,
+    }
+}
+
+/// Renaming the securable at `place`: this server's own update check, then
+/// upstream's, which also asks what creating it in its parent needs.
+const fn rename(own: Need, place: Place, create: &'static [Privilege]) -> Action {
+    Action {
+        name: "RENAME",
+        own,
+        upstream: Check::Manage(place),
+        also: Some(Check::Rename(place, create)),
     }
 }
 
@@ -101,6 +116,11 @@ fn schema_actions(s: Place) -> Vec<Action> {
     vec![
         action("GET", Need::Open, Check::Read(s, &Privilege::UseSchema)),
         action("UPDATE", Need::Any(&[Privilege::Owner]), Check::Manage(s)),
+        rename(
+            Need::Any(&[Privilege::Owner]),
+            s,
+            &[Privilege::CreateSchema],
+        ),
         create(
             "CREATE_TABLE",
             &[Privilege::CreateTable],
@@ -134,6 +154,9 @@ struct ObjectRules {
     read_data_upstream: &'static [Privilege],
     write_data: Need,
     write_data_upstream: &'static [Privilege],
+    /// Where its update can rename it: this server's own check, and what
+    /// creating one in the schema needs.
+    rename: Option<(&'static [Privilege], &'static [Privilege])>,
 }
 
 const TABLE: ObjectRules = ObjectRules {
@@ -144,6 +167,7 @@ const TABLE: ObjectRules = ObjectRules {
     read_data_upstream: upstream::TABLE_READERS,
     write_data: Need::Any(&[Privilege::Modify]),
     write_data_upstream: upstream::TABLE_WRITERS,
+    rename: None,
 };
 
 const VOLUME: ObjectRules = ObjectRules {
@@ -154,6 +178,10 @@ const VOLUME: ObjectRules = ObjectRules {
     read_data_upstream: upstream::VOLUME_READERS,
     write_data: Need::All(&[Privilege::ReadVolume, Privilege::WriteVolume]),
     write_data_upstream: upstream::VOLUME_WRITERS,
+    rename: Some((
+        &[Privilege::Owner, Privilege::Manage],
+        &[Privilege::CreateVolume],
+    )),
 };
 
 const FUNCTION: ObjectRules = ObjectRules {
@@ -164,6 +192,7 @@ const FUNCTION: ObjectRules = ObjectRules {
     read_data_upstream: upstream::MODEL_READERS,
     write_data: Need::Any(&[Privilege::Owner, Privilege::Manage]),
     write_data_upstream: upstream::MODEL_WRITERS,
+    rename: None,
 };
 
 const MODEL: ObjectRules = ObjectRules {
@@ -174,31 +203,43 @@ const MODEL: ObjectRules = ObjectRules {
     read_data_upstream: upstream::MODEL_READERS,
     write_data: Need::Any(&[Privilege::Owner]),
     write_data_upstream: upstream::MODEL_WRITERS,
+    rename: Some((&[Privilege::Owner], MODEL_CREATORS)),
 };
 
 fn object(rules: ObjectRules, prefix: &str, name: &str, place: Place) -> Securable {
+    let mut actions = vec![
+        action("GET", Need::Any(rules.get), Check::Read(place, rules.read)),
+        action(
+            "DELETE",
+            Need::Any(&[Privilege::Owner, Privilege::Manage]),
+            Check::Manage(place),
+        ),
+        action(
+            "READ_DATA",
+            rules.read_data,
+            Check::Data(place, rules.read_data_upstream),
+        ),
+        action(
+            "WRITE_DATA",
+            rules.write_data,
+            Check::Data(place, rules.write_data_upstream),
+        ),
+        // PATH_MANAGE_VERSIONS: an owner, here or above; under the
+        // upstream model OWNER of the object itself, with usage.
+        action(
+            "MANAGE_VERSIONS",
+            Need::Any(&[Privilege::Owner]),
+            Check::Data(place, &[Privilege::Owner]),
+        ),
+    ];
+    if let Some((own, create)) = rules.rename {
+        actions.push(rename(Need::Any(own), place, create));
+    }
     Securable {
         securable_type: rules.securable_type,
         full_name: format!("{prefix}.{name}"),
         id: place.id(),
-        actions: vec![
-            action("GET", Need::Any(rules.get), Check::Read(place, rules.read)),
-            action(
-                "DELETE",
-                Need::Any(&[Privilege::Owner, Privilege::Manage]),
-                Check::Manage(place),
-            ),
-            action(
-                "READ_DATA",
-                rules.read_data,
-                Check::Data(place, rules.read_data_upstream),
-            ),
-            action(
-                "WRITE_DATA",
-                rules.write_data,
-                Check::Data(place, rules.write_data_upstream),
-            ),
-        ],
+        actions,
     }
 }
 
@@ -306,9 +347,14 @@ async fn allowed(state: &AppState, user: Uuid, id: Uuid, action: &Action) -> Res
             all
         }
     };
-    Ok(own
-        && (state.authz_model == AuthzModel::Cascade
-            || upstream::allows(state, user, action.upstream).await?))
+    if !own || state.authz_model == AuthzModel::Cascade {
+        return Ok(own);
+    }
+    Ok(upstream::allows(state, user, action.upstream).await?
+        && match action.also {
+            Some(also) => upstream::allows(state, user, also).await?,
+            None => true,
+        })
 }
 
 /// Every securable, in name order.
