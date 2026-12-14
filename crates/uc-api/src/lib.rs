@@ -19,6 +19,7 @@ pub fn api_router(state: AppState) -> Router {
     Router::new()
         .merge(catalog_api::router(state.clone()))
         .merge(control_api::router(state.clone()))
+        .merge(delta_api::router(state.clone()))
         .route(
             "/",
             axum::routing::get(|| async { "Hello, Unity Catalog!" }),

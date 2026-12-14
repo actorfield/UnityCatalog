@@ -159,7 +159,7 @@ pub async fn delete_with_query(app: &Router, uri: &str, query: &str) -> StatusCo
 
 pub const UC: &str = "/api/2.1/unity-catalog";
 pub const CTRL: &str = "/api/1.0/unity-control";
-pub const DELTA: &str = "/delta/v1";
+pub const DELTA: &str = "/api/2.1/unity-catalog/delta/v1";
 
 /// Build a test app with auth ENABLED and an optional OIDC config.
 /// Uses AllowingAuthorizer so permission checks always pass.

@@ -224,6 +224,53 @@ const ROUTES: &[Route] = &[
         Denied,
     ),
     r(
+        "GET",
+        "/api/2.1/unity-catalog/delta/v1/config",
+        Open("lists the endpoints served and reads no catalog data"),
+    ),
+    r(
+        "POST",
+        "/api/2.1/unity-catalog/delta/v1/catalogs/:catalog/schemas/:schema/staging-tables",
+        Denied,
+    ),
+    r("POST", "/api/2.1/unity-catalog/delta/v1/catalogs/:catalog/schemas/:schema/tables", Denied),
+    r(
+        "GET",
+        "/api/2.1/unity-catalog/delta/v1/catalogs/:catalog/schemas/:schema/tables/:table",
+        Denied,
+    ),
+    r(
+        "POST",
+        "/api/2.1/unity-catalog/delta/v1/catalogs/:catalog/schemas/:schema/tables/:table",
+        Denied,
+    ),
+    r(
+        "DELETE",
+        "/api/2.1/unity-catalog/delta/v1/catalogs/:catalog/schemas/:schema/tables/:table",
+        Denied,
+    ),
+    r(
+        "POST",
+        "/api/2.1/unity-catalog/delta/v1/catalogs/:catalog/schemas/:schema/tables/:table/rename",
+        Denied,
+    ),
+    r(
+        "POST",
+        "/api/2.1/unity-catalog/delta/v1/catalogs/:catalog/schemas/:schema/tables/:table/metrics",
+        Denied,
+    ),
+    r(
+        "GET",
+        "/api/2.1/unity-catalog/delta/v1/catalogs/:catalog/schemas/:schema/tables/:table/credentials",
+        Denied,
+    ),
+    r(
+        "GET",
+        "/api/2.1/unity-catalog/delta/v1/staging-tables/:table_id/credentials",
+        Denied,
+    ),
+    r("GET", "/api/2.1/unity-catalog/delta/v1/temporary-path-credentials", Denied),
+    r(
         "POST",
         "/api/1.0/unity-control/auth/logout",
         Open("acts on the caller's own session"),
@@ -468,7 +515,14 @@ async fn setup(rbac: &RbacApp) -> Value {
         json!({"displayName": SECRET, "members": [{"value": user["id"]}]}),
     )
     .await;
-    json!({"table_id": table["table_id"], "volume_id": volume["volume_id"],
+    let staging = admin(
+        rbac,
+        "POST",
+        format!("{UC}/staging-tables"),
+        json!({"name": SECRET, "catalog_name": SECRET, "schema_name": SECRET}),
+    )
+    .await;
+    json!({"table_id": table["table_id"], "staging_id": staging["id"], "volume_id": volume["volume_id"],
            "function_id": function["function_id"], "user_id": user["id"],
            "group_id": group["id"]})
 }
@@ -500,6 +554,10 @@ fn request(template: &str, method: &str, ids: &Value) -> (String, Option<Value>)
             },
         )
         .replace(":version", "1")
+        .replace(":catalog", SECRET)
+        .replace(":schema", SECRET)
+        .replace(":table_id", ids["staging_id"].as_str().unwrap())
+        .replace(":table", SECRET)
         .replace(
             ":id",
             if template.contains("/Groups/") {
@@ -552,6 +610,17 @@ fn request(template: &str, method: &str, ids: &Value) -> (String, Option<Value>)
         ("POST", "/delta/preview/commits") => json!({"table_id": ids["table_id"],
             "table_uri": "s3://bkt/c/t", "commit_info": {"version": 1, "timestamp": 1,
             "file_name": "1.json", "file_size": 1, "file_modification_timestamp": 1}}),
+        (_, "/delta/v1/catalogs/:catalog/schemas/:schema/staging-tables") => json!({"name": "new"}),
+        (_, "/delta/v1/catalogs/:catalog/schemas/:schema/tables") => json!({"name": "new",
+            "location": "s3://bkt/c/new", "table-type": "EXTERNAL"}),
+        ("POST", "/delta/v1/catalogs/:catalog/schemas/:schema/tables/:table") => json!({
+            "updates": [{"action": "set-table-comment", "comment": "x"}]}),
+        (_, "/delta/v1/catalogs/:catalog/schemas/:schema/tables/:table/rename") => {
+            json!({"new-name": "renamed"})
+        }
+        (_, "/delta/v1/catalogs/:catalog/schemas/:schema/tables/:table/metrics") => {
+            json!({"table-id": ids["table_id"]})
+        }
         ("POST", "/scim2/Users") => json!({"userName": "new@x.test", "externalId": "new-sub"}),
         ("POST", "/scim2/Groups") => json!({"displayName": "new-group"}),
         ("PUT", p) if p.starts_with("/scim2/Groups/") => json!({"displayName": SECRET}),
@@ -573,6 +642,10 @@ fn request(template: &str, method: &str, ids: &Value) -> (String, Option<Value>)
             || template.ends_with("/models"))
     {
         format!("{path}?catalog_name={SECRET}&schema_name={SECRET}")
+    } else if template.ends_with("/credentials") && template.contains("/delta/v1/catalogs/") {
+        format!("{path}?operation=READ_WRITE")
+    } else if template.ends_with("/temporary-path-credentials") && template.contains("/delta/") {
+        format!("{path}?location=s3://bkt/c/t&operation=READ")
     } else if method == "GET" && template.ends_with("/schemas") {
         format!("{path}?catalog_name={SECRET}")
     } else {
@@ -617,12 +690,18 @@ async fn ungranted_caller_is_refused(model: AuthzModel) {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
+/// HEAD is a route of its own in the Delta API, not GET's automatic one, so
+/// the table above lists only its GET.
 #[tokio::test]
-async fn delta_v1_is_not_served() {
-    let rbac = RbacApp::new().await;
-    for path in ["/delta/v1/config", "/delta/v1/catalogs/c/schemas/s/tables"] {
-        let (s, _) = rbac.call(ADMIN, "GET", path, None).await;
-        assert_eq!(s, StatusCode::NOT_FOUND, "{path}");
+async fn delta_table_exists_is_refused_to_an_ungranted_caller() {
+    for model in [AuthzModel::Cascade, AuthzModel::Upstream] {
+        let rbac = RbacApp::with_model(model).await;
+        setup(&rbac).await;
+        let path = format!("{UC}/delta/v1/catalogs/{SECRET}/schemas/{SECRET}/tables/{SECRET}");
+        let (s, _) = rbac.call(ADMIN, "HEAD", &path, None).await;
+        assert_eq!(s, StatusCode::OK, "{model:?}: the admin");
+        let (s, _) = rbac.call(STRANGER, "HEAD", &path, None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{model:?}: a caller with no grants");
     }
 }
 

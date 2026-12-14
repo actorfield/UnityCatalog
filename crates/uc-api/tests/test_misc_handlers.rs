@@ -407,7 +407,7 @@ async fn delta_table_credentials_local() {
 
     let (s, body) = get(
         &app,
-        &format!("{DELTA}/catalogs/misc_cat/schemas/misc_sch/tables/dc_t/credentials"),
+        &format!("{DELTA}/catalogs/misc_cat/schemas/misc_sch/tables/dc_t/credentials?operation=READ_WRITE"),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
@@ -419,7 +419,7 @@ async fn delta_path_credentials_local() {
     let (app, _) = build_test_app().await;
     let (s, body) = get(
         &app,
-        &format!("{DELTA}/temporary-path-credentials?path=file:///tmp/test"),
+        &format!("{DELTA}/temporary-path-credentials?location=file:///tmp/test&operation=READ"),
     )
     .await;
     assert_eq!(s, StatusCode::OK);

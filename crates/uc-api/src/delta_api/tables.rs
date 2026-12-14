@@ -1,9 +1,16 @@
+use crate::catalog_api::{
+    helpers::{auth_principal, get_user, require, require_any, require_caller, require_view},
+    upstream::{self, Check, Place, Update},
+};
 use crate::state::AppState;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    Json,
+    Extension, Json,
 };
+use std::sync::Arc;
+use uc_auth::UcClaims;
+use uc_types::Privilege;
 use uc_db::{
     models::staging::StagingTableRow,
     repos::{schema, staging, table},
@@ -17,10 +24,17 @@ use uuid::Uuid;
 
 pub async fn create_staging_table(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path((catalog, schema)): Path<(String, String)>,
     Json(req): Json<DeltaCreateStagingTableRequest>,
 ) -> Result<Json<DeltaStagingTableResponse>, UcError> {
     let schema_row = schema::get_by_full_name(&state.pool, &catalog, &schema).await?;
+    if state.auth_enabled {
+        let user = get_user(&state, &claims).await?;
+        require(&state, user.id, schema_row.id, Privilege::CreateTable).await?;
+        let check = Check::Create(Place::schema(&schema_row), &[Privilege::CreateTable]);
+        upstream::require(&state, user.id, check).await?;
+    }
     let id = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp_millis();
     let loc = format!("file:///tmp/uc/staging/{}", id);
@@ -30,7 +44,7 @@ pub async fn create_staging_table(
         name: req.name,
         staging_location: loc.clone(),
         created_at: now,
-        created_by: None,
+        created_by: auth_principal(&state, &claims),
         accessed_at: now,
         stage_committed: false,
         stage_committed_at: None,
@@ -39,6 +53,10 @@ pub async fn create_staging_table(
         last_cleanup_at: None,
     };
     staging::create(&state.pool, &row).await?;
+    if state.auth_enabled {
+        let user = get_user(&state, &claims).await?;
+        state.authorizer.grant(user.id, id, Privilege::Owner).await?;
+    }
     Ok(Json(DeltaStagingTableResponse {
         table_id: id,
         table_type: Some("MANAGED".to_string()),
@@ -53,10 +71,17 @@ pub async fn create_staging_table(
 
 pub async fn create_table(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path((catalog, schema)): Path<(String, String)>,
     Json(req): Json<DeltaCreateTableRequest>,
 ) -> Result<Json<DeltaLoadTableResponse>, UcError> {
     let schema_row = schema::get_by_full_name(&state.pool, &catalog, &schema).await?;
+    if state.auth_enabled {
+        let user = get_user(&state, &claims).await?;
+        require(&state, user.id, schema_row.id, Privilege::CreateTable).await?;
+        let check = Check::Create(Place::schema(&schema_row), &[Privilege::CreateTable]);
+        upstream::require(&state, user.id, check).await?;
+    }
     let limits = &state.limits;
     limits.properties(req.properties.as_ref())?;
     limits.delta_columns(req.columns.as_ref(), req.partition_columns.as_deref())?;
@@ -73,9 +98,9 @@ pub async fn create_table(
         schema_id: schema_row.id,
         name: req.name.clone(),
         r#type: table_type,
-        owner: None,
+        owner: auth_principal(&state, &claims),
         created_at: now,
-        created_by: None,
+        created_by: auth_principal(&state, &claims),
         updated_at: None,
         updated_by: None,
         data_source_format: Some("DELTA".into()),
@@ -91,6 +116,11 @@ pub async fn create_table(
         uniform_iceberg_converted_delta_timestamp: None,
     };
     table::create(&state.pool, &row).await?;
+    if state.auth_enabled {
+        let user = get_user(&state, &claims).await?;
+        state.authorizer.grant(user.id, id, Privilege::Owner).await?;
+        state.authorizer.add_hierarchy_child(schema_row.id, id).await?;
+    }
     let metadata = build_metadata(id, &req);
     Ok(Json(DeltaLoadTableResponse {
         metadata,
@@ -102,10 +132,12 @@ pub async fn create_table(
 
 pub async fn load_table(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path((catalog, schema, table)): Path<(String, String, String)>,
 ) -> Result<Json<DeltaLoadTableResponse>, UcError> {
     let schema_row = schema::get_by_full_name(&state.pool, &catalog, &schema).await?;
     let row = table::get_by_schema_and_name(&state.pool, schema_row.id, &table).await?;
+    require_view(&state, &claims, Place::object(&schema_row, row.id), Privilege::Select).await?;
     // A table with no commits reports version 0, matching what `create` returns
     // just above — otherwise creating a table and immediately loading it gives
     // two different versions.
@@ -140,20 +172,33 @@ pub async fn load_table(
 
 pub async fn table_exists(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path((catalog, schema, table)): Path<(String, String, String)>,
 ) -> Result<StatusCode, UcError> {
     let schema_row = schema::get_by_full_name(&state.pool, &catalog, &schema).await?;
-    table::get_by_schema_and_name(&state.pool, schema_row.id, &table).await?;
+    let row = table::get_by_schema_and_name(&state.pool, schema_row.id, &table).await?;
+    require_view(&state, &claims, Place::object(&schema_row, row.id), Privilege::Select).await?;
     Ok(StatusCode::OK)
 }
 
 pub async fn update_table(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path((catalog, schema, table)): Path<(String, String, String)>,
     Json(req): Json<DeltaUpdateTableRequest>,
 ) -> Result<Json<DeltaLoadTableResponse>, UcError> {
     let schema_row = schema::get_by_full_name(&state.pool, &catalog, &schema).await?;
     let row = table::get_by_schema_and_name(&state.pool, schema_row.id, &table).await?;
+    // As the commits API: SELECT and MODIFY (OWNER implies both).
+    let place = Place::object(&schema_row, row.id);
+    require_caller(&state, &claims, &[Privilege::Select], Check::Usage(place)).await?;
+    require_caller(
+        &state,
+        &claims,
+        &[Privilege::Modify],
+        Check::Data(place, upstream::TABLE_WRITERS),
+    )
+    .await?;
     let now = chrono::Utc::now().timestamp_millis();
     // -1 here, unlike the load path above: this is the *last committed*
     // version, so an empty table must read as "one before zero" for the next
@@ -365,10 +410,16 @@ pub async fn update_table(
 
 pub async fn delete_table(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path((catalog, schema, table)): Path<(String, String, String)>,
 ) -> Result<StatusCode, UcError> {
     let schema_row = schema::get_by_full_name(&state.pool, &catalog, &schema).await?;
     let row = table::get_by_schema_and_name(&state.pool, schema_row.id, &table).await?;
+    if state.auth_enabled {
+        let user = get_user(&state, &claims).await?;
+        require_any(&state, user.id, row.id, &[Privilege::Owner, Privilege::Manage]).await?;
+        upstream::require(&state, user.id, Check::Manage(Place::object(&schema_row, row.id))).await?;
+    }
     table::delete_columns(&state.pool, row.id).await?;
     uc_db::repos::property::delete_for_entity(&state.pool, row.id, "table").await?;
     table::delete(&state.pool, row.id).await?;
@@ -377,11 +428,23 @@ pub async fn delete_table(
 
 pub async fn rename_table(
     State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path((catalog, schema, table)): Path<(String, String, String)>,
     Json(req): Json<uc_openapi::delta::DeltaRenameTableRequest>,
 ) -> Result<Json<DeltaLoadTableResponse>, UcError> {
     let schema_row = schema::get_by_full_name(&state.pool, &catalog, &schema).await?;
     let row = table::get_by_schema_and_name(&state.pool, schema_row.id, &table).await?;
+    if state.auth_enabled {
+        let user = get_user(&state, &claims).await?;
+        require_any(&state, user.id, row.id, &[Privilege::Owner, Privilege::Manage]).await?;
+        let renames = Update {
+            renames: true,
+            owner_only: false,
+        };
+        let place = Place::object(&schema_row, row.id);
+        upstream::require_update(&state, user.id, place, renames, &[Privilege::CreateTable]).await?;
+    }
+    crate::catalog_api::helpers::validate_sql_name(&req.new_name)?;
     let now = chrono::Utc::now().timestamp_millis();
     table::rename(&state.pool, row.id, &req.new_name, now).await?;
     let updated = table::get_by_id(&state.pool, row.id).await?;
@@ -407,10 +470,14 @@ pub async fn rename_table(
 }
 
 pub async fn report_metrics(
-    State(_state): State<AppState>,
-    Path(_p): Path<(String, String, String)>,
-) -> StatusCode {
-    StatusCode::OK
+    State(state): State<AppState>,
+    Extension(claims): Extension<Arc<UcClaims>>,
+    Path((catalog, schema, table)): Path<(String, String, String)>,
+) -> Result<StatusCode, UcError> {
+    let schema_row = schema::get_by_full_name(&state.pool, &catalog, &schema).await?;
+    let row = table::get_by_schema_and_name(&state.pool, schema_row.id, &table).await?;
+    require_view(&state, &claims, Place::object(&schema_row, row.id), Privilege::Select).await?;
+    Ok(StatusCode::OK)
 }
 
 fn build_metadata(id: Uuid, req: &DeltaCreateTableRequest) -> DeltaTableMetadata {
