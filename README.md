@@ -108,13 +108,31 @@ Requires the server to be running and seeded first.
 | Delta Commits | list, commit |
 | Temp Credentials | table, volume, model-version, function, path |
 
-### Delta REST API — not served
+### Delta REST API — `/api/2.1/unity-catalog/delta/v1/*`
 
-The Delta REST API (`/api/2.1/unity-catalog/delta/v1/*`) is not served: its
-handlers don't yet authorize the caller or follow the upstream spec. Until they
-do, point Spark's Unity Catalog connector at the catalog API with
-`spark.sql.catalog.<name>.deltaRestApi.enabled=false`; managed Delta tables then
-go through staging tables and the Delta commits API above.
+The API Delta clients use by default, including Spark's Unity Catalog
+connector, as the upstream spec defines it. Every route authorizes the caller on
+the rules of its catalog-API counterpart.
+
+| Route | Does |
+|---|---|
+| `GET /config?catalog=` | The catalog's protocol version and the endpoints served |
+| `POST .../staging-tables` | A staging table for a managed table: its location under the storage root, credentials for its first commit, and the protocol and properties a managed table must declare |
+| `POST .../tables` | Registers a table: a managed one from its staging table (once, by its creator, checked against that contract), or an external one at a location the caller may use |
+| `GET`, `HEAD .../tables/{table}` | The table's schema, partition columns, properties, unbackfilled commits (newest first) and latest version |
+| `POST .../tables/{table}` | Updates it: `add-commit`, `set-latest-backfilled-version`, schema, partition columns, properties, protocol, domain metadata, comment. `requirements` assert its uuid or etag |
+| `POST .../tables/{table}/rename`, `DELETE`, `POST .../metrics` | As their names say |
+| `GET .../tables/{table}/credentials`, `GET /staging-tables/{table_id}/credentials`, `GET /temporary-path-credentials` | Storage credentials, on the rules of the matching `temporary-*-credentials` |
+
+An update takes the Delta commits API's rules (the next version only, a replay
+of the accepted commit changes nothing, at most ten commits not yet backfilled)
+and is checked as a whole before anything is written. A managed table's
+protocol, domain metadata and last commit are kept as table properties
+(`delta.minReaderVersion`, `delta.feature.*`, `delta.lastUpdateVersion`, ...):
+the server derives them, so `set-properties` can't change them.
+
+Not implemented: UniForm (Iceberg) metadata, and upstream's checks on column
+mapping identities in `set-columns`.
 
 ### Control API — `/api/1.0/unity-control/*`
 
