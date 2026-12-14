@@ -102,7 +102,7 @@ Requires the server to be running and seeded first.
 | Model Versions | list, create, get, update, finalize, delete |
 | Credentials | list, create, get, update, delete |
 | External Locations | list, create, get, update, delete |
-| Permissions | get, update. The name is the rest of the path, since a `FILE` securable's name (`<volume full name>/<path>`) contains `/` |
+| Permissions | get, update. The name is the rest of the path, since a `FILE` securable's name (`<volume full name>/<path>`) contains `/`. `get` lists every grant to those who manage the securable (its owner, or an owner above it; a metastore admin; MANAGE), and to anyone else only the grants held by themselves and their groups |
 | Metastore | summary |
 | Staging Tables | create |
 | Delta Commits | list, commit |

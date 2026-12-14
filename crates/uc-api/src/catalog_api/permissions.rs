@@ -9,6 +9,7 @@ use axum::{
     extract::{Path, Query, State},
     Extension, Json,
 };
+use std::collections::HashSet;
 use std::sync::Arc;
 use uc_auth::UcClaims;
 use uc_db::repos::user;
@@ -160,9 +161,49 @@ async fn resolve_resource(
     Ok(resource)
 }
 
+/// Whose grants on a securable a caller may read. Those who manage its grants
+/// (its owner, or an owner of something above it; a metastore admin; MANAGE
+/// on it) read them all. Anyone else reads only the grants held by themselves
+/// and the groups they belong to, so a member can see what they hold without
+/// learning who else holds what.
+enum Visible {
+    All,
+    Held(HashSet<Uuid>),
+}
+
+impl Visible {
+    async fn of(state: &AppState, claims: &UcClaims, resource: Uuid) -> Result<Self, UcError> {
+        if !state.auth_enabled {
+            return Ok(Self::All);
+        }
+        let caller = get_user(state, claims).await?;
+        let auth = &state.authorizer;
+        if auth.owns(caller.id, resource).await?
+            || auth
+                .authorize(caller.id, state.metastore_id, Privilege::Owner)
+                .await?
+            || auth
+                .authorize(caller.id, resource, Privilege::Manage)
+                .await?
+        {
+            return Ok(Self::All);
+        }
+        let mut held: HashSet<Uuid> = auth.groups_of(caller.id).await?.into_iter().collect();
+        held.insert(caller.id);
+        Ok(Self::Held(held))
+    }
+
+    fn sees(&self, holder: Uuid) -> bool {
+        match self {
+            Self::All => true,
+            Self::Held(held) => held.contains(&holder),
+        }
+    }
+}
+
 pub async fn get(
     State(state): State<AppState>,
-    Extension(_claims): Extension<Arc<UcClaims>>,
+    Extension(claims): Extension<Arc<UcClaims>>,
     Path((securable_type, full_name)): Path<(String, String)>,
     Query(params): Query<GetParams>,
 ) -> Result<Json<PermissionsList>, UcError> {
@@ -170,6 +211,7 @@ pub async fn get(
     let resource_id = resolve_resource(&state, &securable_type, &full_name)
         .await?
         .id();
+    let visible = Visible::of(&state, &claims, resource_id).await?;
 
     let privilege_assignments: Vec<PrivilegeAssignment> =
         if let Some(ref principal) = params.principal {
@@ -186,7 +228,7 @@ pub async fn get(
                             .authorizer
                             .list_privileges(holder, resource_id)
                             .await?;
-                        if !privs.is_empty() {
+                        if !privs.is_empty() && visible.sees(holder) {
                             grants.push((holder, privs));
                         }
                     }
@@ -196,10 +238,11 @@ pub async fn get(
                 Err(e) => return Err(e),
             }
         } else {
-            let grants = state
+            let mut grants = state
                 .authorizer
                 .list_grants_on_resource(resource_id)
                 .await?;
+            grants.retain(|(holder, _)| visible.sees(*holder));
             grants_to_assignments(&state, grants).await?
         };
 
