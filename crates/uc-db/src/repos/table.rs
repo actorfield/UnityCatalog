@@ -69,6 +69,44 @@ pub async fn create_claiming(
         .await
 }
 
+/// Create the table a staging table becomes (`row.id` is the staging table's),
+/// marking it committed in the same commit: a create that is refused leaves the
+/// staging table usable, and a staging table commits once.
+pub async fn create_from_staging(
+    store: &Store,
+    row: &TableRow,
+    committed_at: i64,
+) -> Result<TableRow, UcError> {
+    let row = row.clone();
+    store
+        .commit("CREATE TABLE", |snap| {
+            let staged = super::staging::commit_action(snap, row.id, committed_at)?;
+            if snap
+                .get_by_natural_key(EntityKind::Table, &nk(row.schema_id, &row.name))
+                .is_some()
+            {
+                return Err(UcError::new(
+                    ErrorCode::TableAlreadyExists,
+                    format!("Table '{}' already exists", row.name),
+                ));
+            }
+            let body = serde_json::to_value(&row)
+                .map_err(|e| UcError::new(ErrorCode::Internal, e.to_string()))?;
+            Ok((
+                vec![
+                    staged,
+                    Action::Upsert {
+                        kind: EntityKind::Table,
+                        id: row.id,
+                        body,
+                    },
+                ],
+                row.clone(),
+            ))
+        })
+        .await
+}
+
 pub async fn get_by_id(store: &Store, id: Uuid) -> Result<TableRow, UcError> {
     let snap = store.snapshot().await;
     snap.get(EntityKind::Table, id)

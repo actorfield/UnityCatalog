@@ -83,6 +83,14 @@ pub(crate) async fn vend_staging(
             ));
         }
     }
+    // From the commit on, the location is the table's: its credentials, with
+    // the table's checks, are the only way to it.
+    if staging.stage_committed {
+        return Err(UcError::new(
+            ErrorCode::FailedPrecondition,
+            "The staging table has been committed; ask for the table's credentials.",
+        ));
+    }
     let ctx = build_ctx(
         &staging.staging_location,
         CredentialOperation::ReadWrite,

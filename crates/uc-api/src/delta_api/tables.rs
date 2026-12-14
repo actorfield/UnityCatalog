@@ -192,13 +192,13 @@ pub async fn create_table(
             .unwrap_or_else(|| contract::domain_metadata_of(&props));
         contract::validate_managed(protocol, &dm, &props)?;
         contract::validate_table_id(&props, staged.id)?;
-        // Before the staging table is spent.
+        // Before anything is written.
         columns::rows(
             staged.id,
             schema_def,
             req.partition_columns.as_deref().unwrap_or_default(),
         )?;
-        claim_staging(&state, &claims, &location, now).await?
+        claim_staging(&state, &claims, &location, schema_row.id).await?
     } else {
         authorize_location(&state, &claims, &location, LocationUse::Table).await?;
         (Uuid::now_v7(), location.clone())
@@ -227,12 +227,11 @@ pub async fn create_table(
         uniform_iceberg_converted_delta_version: None,
         uniform_iceberg_converted_delta_timestamp: None,
     };
-    let claimed = if managed {
-        None
+    let created = if managed {
+        table::create_from_staging(&state.pool, &row, now).await?
     } else {
-        claim(&state, Some(&location))
+        table::create_claiming(&state.pool, &row, claim(&state, Some(&location))).await?
     };
-    let created = table::create_claiming(&state.pool, &row, claimed).await?;
     table::insert_columns(&state.pool, &col_rows).await?;
     property::replace(&state.pool, id, "table", &props).await?;
     if state.auth_enabled {

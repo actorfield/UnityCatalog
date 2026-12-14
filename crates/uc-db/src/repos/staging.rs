@@ -3,7 +3,7 @@
 use crate::models::staging::StagingTableRow;
 use crate::store::action::{Action, EntityKind};
 use crate::store::row::Row;
-use crate::store::Store;
+use crate::store::{Snapshot, Store};
 use uc_errors::{ErrorCode, UcError};
 use uuid::Uuid;
 
@@ -66,6 +66,37 @@ pub async fn get_by_location(store: &Store, location: &str) -> Result<StagingTab
             ErrorCode::NotFound,
             format!("Staging table at '{}' not found", location),
         )
+    })
+}
+
+/// The write that commits staging table `id` into a table, for the commit
+/// that creates the table. Refused if it is gone or already committed.
+pub(crate) fn commit_action(
+    snap: &Snapshot,
+    id: Uuid,
+    committed_at: i64,
+) -> Result<Action, UcError> {
+    let current = snap
+        .get(EntityKind::StagingTable, id)
+        .ok_or_else(|| UcError::new(ErrorCode::NotFound, "Staging table not found"))?;
+    let mut row = row_of(current)?;
+    if row.stage_committed {
+        return Err(UcError::new(
+            ErrorCode::FailedPrecondition,
+            format!(
+                "Staging table at '{}' has already been committed.",
+                row.staging_location
+            ),
+        ));
+    }
+    row.stage_committed = true;
+    row.stage_committed_at = Some(committed_at);
+    let body =
+        serde_json::to_value(&row).map_err(|e| UcError::new(ErrorCode::Internal, e.to_string()))?;
+    Ok(Action::Upsert {
+        kind: EntityKind::StagingTable,
+        id,
+        body,
     })
 }
 

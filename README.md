@@ -129,7 +129,12 @@ of the accepted commit changes nothing, at most ten commits not yet backfilled)
 and is checked as a whole before anything is written. A managed table's
 protocol, domain metadata and last commit are kept as table properties
 (`delta.minReaderVersion`, `delta.feature.*`, `delta.lastUpdateVersion`, ...):
-the server derives them, so `set-properties` can't change them.
+the server derives them, so `set-properties` can't change them. On an external
+table a `SELECT` and `MODIFY` holder may change the comment, columns and
+properties without a commit, as the commits API allows.
+
+A staging table becomes a table once, in the schema it was made for; its
+credentials are refused from then on.
 
 Not implemented: UniForm (Iceberg) metadata, and upstream's checks on column
 mapping identities in `set-columns`.

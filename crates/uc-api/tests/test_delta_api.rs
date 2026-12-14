@@ -234,6 +234,68 @@ async fn delta_managed_table_is_created_from_its_staging_table_once() {
 }
 
 #[tokio::test]
+async fn a_staging_table_becomes_a_table_only_in_its_own_schema() {
+    let (app, _) = build_test_app().await;
+    setup(&app).await;
+    post(
+        &app,
+        &format!("{UC}/schemas"),
+        json!({"name":"other","catalog_name":"d_cat"}),
+    )
+    .await;
+    let staged = staging(&app, "m").await;
+
+    let other = format!("{DELTA}/catalogs/d_cat/schemas/other/tables");
+    let (s, b) = post(&app, &other, managed_body("m", &staged)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    // The catalog API's managed create claims the same way.
+    let (s, b) = post(
+        &app,
+        &format!("{UC}/tables"),
+        json!({"name":"m","catalog_name":"d_cat","schema_name":"other","table_type":"MANAGED",
+               "data_source_format":"DELTA","storage_location": staged["location"]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+
+    let (s, b) = post(&app, &tables_path(), managed_body("m", &staged)).await;
+    assert_eq!(s, StatusCode::OK, "nothing was spent: {b}");
+}
+
+#[tokio::test]
+async fn staging_credentials_end_when_the_table_is_committed() {
+    let (app, _) = build_test_app().await;
+    setup(&app).await;
+    let staged = staging(&app, "m").await;
+    let creds = format!(
+        "{DELTA}/staging-tables/{}/credentials",
+        staged["table-id"].as_str().unwrap()
+    );
+    let (s, b) = get(&app, &creds).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let (s, _) = post(&app, &tables_path(), managed_body("m", &staged)).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, b) = get(&app, &creds).await;
+    assert_ne!(s, StatusCode::OK, "{b}");
+    assert!(b.to_string().contains("committed"), "{b}");
+}
+
+#[tokio::test]
+async fn a_taken_name_does_not_spend_the_staging_table() {
+    let (app, _) = build_test_app().await;
+    setup(&app).await;
+    external(&app, "taken").await;
+    let staged = staging(&app, "taken").await;
+
+    let (s, b) = post(&app, &tables_path(), managed_body("taken", &staged)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert_eq!(b["error_code"], "TABLE_ALREADY_EXISTS");
+    let (s, b) = post(&app, &tables_path(), managed_body("free", &staged)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+}
+
+#[tokio::test]
 async fn delta_managed_create_refuses_a_table_that_breaks_the_contract() {
     let (app, _) = build_test_app().await;
     setup(&app).await;

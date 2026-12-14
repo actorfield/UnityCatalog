@@ -52,13 +52,15 @@ pub async fn create(
     let caller = auth_principal(&state, &claims);
 
     // ── #1143: Managed table staging commit flow ──────────────────────────────
+    let mut from_staging = false;
     let (id, storage_location) = match req.table_type {
         TableType::Managed => {
             let storage_loc = req.storage_location.as_deref().unwrap_or("");
 
             // If caller provided a staging location, find and commit the staging table
             let (table_id, resolved_loc) = if !storage_loc.is_empty() {
-                claim_staging(&state, &claims, storage_loc, now).await?
+                from_staging = true;
+                claim_staging(&state, &claims, storage_loc, schema.id).await?
             } else {
                 // No staging location provided — auto-derive from storage_root hierarchy
                 let root = managed_storage::resolve_storage_root(
@@ -115,7 +117,11 @@ pub async fn create(
         TableType::Managed => None,
         _ => claim(&state, req.storage_location.as_deref()),
     };
-    let created = table::create_claiming(&state.pool, &row, claim).await?;
+    let created = if from_staging {
+        table::create_from_staging(&state.pool, &row, now).await?
+    } else {
+        table::create_claiming(&state.pool, &row, claim).await?
+    };
     // Insert columns
     if let Some(ref cols) = req.columns {
         table::insert_columns(&state.pool, &column_rows(id, cols)).await?;
@@ -355,16 +361,16 @@ fn to_table_info(
     }
 }
 
-/// The staging table at `location`, committed into a MANAGED table by its
-/// creator: its id (the table takes it) and location. A staging table commits
-/// once.
+/// The staging table at `location`, checked for its creator to commit into a
+/// MANAGED table of `schema_id`: its id (the table takes it) and location.
+/// Nothing is written; `table::create_from_staging` spends it.
 pub(crate) async fn claim_staging(
     state: &AppState,
     claims: &UcClaims,
     storage_loc: &str,
-    now: i64,
+    schema_id: Uuid,
 ) -> Result<(Uuid, String), UcError> {
-    // Commit the staging table — find by location, validate caller owns it
+    // Find by location, validate the caller owns it
     let staging = staging::get_by_location(&state.pool, storage_loc)
         .await
         .map_err(|_| {
@@ -402,8 +408,15 @@ pub(crate) async fn claim_staging(
         }
     }
 
-    // Mark staging as committed — use staging UUID as table ID (Java behaviour)
-    staging::mark_committed(&state.pool, staging.id, now).await?;
+    // Its data sits under that schema's storage; another schema's grants must
+    // not come to govern it.
+    if staging.schema_id != schema_id {
+        return Err(UcError::invalid_argument(format!(
+            "Staging table at '{storage_loc}' was made for another schema."
+        )));
+    }
+
+    // The table takes the staging UUID (Java behaviour)
     Ok((staging.id, staging.staging_location.clone()))
 }
 
