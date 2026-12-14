@@ -33,12 +33,12 @@ fn catalog_op(op: &DeltaCredentialOperation) -> CredentialOperation {
 }
 
 /// The credentials in the Delta API's shape, for `prefix`.
-fn response(
+pub fn storage_credentials(
     prefix: String,
     operation: DeltaCredentialOperation,
     creds: TemporaryCredentials,
-) -> Json<DeltaCredentialsResponse> {
-    let storage_credentials = match creds.aws_temp_credentials {
+) -> Vec<DeltaStorageCredential> {
+    match creds.aws_temp_credentials {
         Some(aws) => vec![DeltaStorageCredential {
             prefix,
             operation,
@@ -50,9 +50,16 @@ fn response(
             expiration_time_ms: creds.expiration_time,
         }],
         None => vec![],
-    };
+    }
+}
+
+fn response(
+    prefix: String,
+    operation: DeltaCredentialOperation,
+    creds: TemporaryCredentials,
+) -> Json<DeltaCredentialsResponse> {
     Json(DeltaCredentialsResponse {
-        storage_credentials,
+        storage_credentials: storage_credentials(prefix, operation, creds),
     })
 }
 
@@ -79,7 +86,11 @@ pub async fn get_staging_credentials(
         .parse()
         .map_err(|_| UcError::invalid_argument("invalid table_id"))?;
     let (location, creds) = vend_staging(&state, &claims, id).await?;
-    Ok(response(location, DeltaCredentialOperation::ReadWrite, creds))
+    Ok(response(
+        location,
+        DeltaCredentialOperation::ReadWrite,
+        creds,
+    ))
 }
 
 /// A path's credentials, on the rules of `temporary-path-credentials`.
@@ -88,6 +99,13 @@ pub async fn get_path_credentials(
     Extension(claims): Extension<Arc<UcClaims>>,
     Query(p): Query<PathCredParams>,
 ) -> Result<Json<DeltaCredentialsResponse>, UcError> {
-    let creds = vend_path(&state, &claims, &p.location, &catalog_op(&p.operation), None).await?;
+    let creds = vend_path(
+        &state,
+        &claims,
+        &p.location,
+        &catalog_op(&p.operation),
+        None,
+    )
+    .await?;
     Ok(response(p.location, p.operation, creds))
 }

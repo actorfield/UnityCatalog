@@ -22,13 +22,22 @@ pub struct DeltaCatalogConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeltaProtocol {
-    #[serde(rename = "minReaderVersion")]
+    #[serde(rename = "min-reader-version")]
     pub min_reader_version: i32,
-    #[serde(rename = "minWriterVersion")]
+    #[serde(rename = "min-writer-version")]
     pub min_writer_version: i32,
-    #[serde(rename = "readerFeatures", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "reader-features", skip_serializing_if = "Option::is_none")]
     pub reader_features: Option<Vec<String>>,
-    #[serde(rename = "writerFeatures", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "writer-features", skip_serializing_if = "Option::is_none")]
+    pub writer_features: Option<Vec<String>>,
+}
+
+/// The features a staging table's response suggests, without versions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeltaSuggestedProtocol {
+    #[serde(rename = "reader-features", skip_serializing_if = "Option::is_none")]
+    pub reader_features: Option<Vec<String>>,
+    #[serde(rename = "writer-features", skip_serializing_if = "Option::is_none")]
     pub writer_features: Option<Vec<String>>,
 }
 
@@ -211,6 +220,8 @@ pub struct DeltaCreateTableRequest {
     #[serde(rename = "table-type", skip_serializing_if = "Option::is_none")]
     pub table_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub columns: Option<DeltaStructType>,
     #[serde(rename = "partition-columns", skip_serializing_if = "Option::is_none")]
     pub partition_columns: Option<Vec<String>>,
@@ -218,6 +229,8 @@ pub struct DeltaCreateTableRequest {
     pub protocol: Option<DeltaProtocol>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub properties: Option<HashMap<String, String>>,
+    #[serde(rename = "domain-metadata", skip_serializing_if = "Option::is_none")]
+    pub domain_metadata: Option<DeltaDomainMetadataUpdates>,
     #[serde(
         rename = "last-commit-timestamp-ms",
         skip_serializing_if = "Option::is_none"
@@ -250,17 +263,19 @@ pub struct DeltaStagingTableResponse {
     #[serde(rename = "required-protocol", skip_serializing_if = "Option::is_none")]
     pub required_protocol: Option<DeltaProtocol>,
     #[serde(rename = "suggested-protocol", skip_serializing_if = "Option::is_none")]
-    pub suggested_protocol: Option<DeltaProtocol>,
+    pub suggested_protocol: Option<DeltaSuggestedProtocol>,
+    /// A null value means any valid value is allowed.
     #[serde(
         rename = "required-properties",
         skip_serializing_if = "Option::is_none"
     )]
-    pub required_properties: Option<HashMap<String, String>>,
+    pub required_properties: Option<HashMap<String, Option<String>>>,
+    /// A null value means the client generates the value.
     #[serde(
         rename = "suggested-properties",
         skip_serializing_if = "Option::is_none"
     )]
-    pub suggested_properties: Option<HashMap<String, String>>,
+    pub suggested_properties: Option<HashMap<String, Option<String>>>,
 }
 
 // ── Delta Update Table (CCv2) ─────────────────────────────────────────────────
@@ -470,7 +485,7 @@ mod tests {
             "requirements": [{"type":"assert-etag","etag":"abc123"}],
             "updates": [
                 {"action":"set-properties","updates":{"key":"val"}},
-                {"action":"set-protocol","protocol":{"minReaderVersion":1,"minWriterVersion":2}}
+                {"action":"set-protocol","protocol":{"min-reader-version":1,"min-writer-version":2}}
             ]
         }"#;
         let req: DeltaUpdateTableRequest = serde_json::from_str(json).unwrap();

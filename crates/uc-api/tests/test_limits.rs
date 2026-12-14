@@ -337,35 +337,56 @@ fn delta_tables() -> String {
     format!("{DELTA}/catalogs/c/schemas/s/tables")
 }
 
+/// A valid Delta create request for an external table, to which a test adds
+/// what it is probing.
+fn delta_body(name: &str, location: &str) -> Value {
+    json!({"name": name, "location": location, "table-type": "EXTERNAL",
+           "columns": delta_schema(&["a"]),
+           "protocol": {"min-reader-version": 1, "min-writer-version": 2},
+           "last-commit-timestamp-ms": 1})
+}
+
+fn with(mut body: Value, key: &str, value: Value) -> Value {
+    body[key] = value;
+    body
+}
+
 #[tokio::test]
 async fn delta_create_limits() {
-    let app = app().await;
+    let (app, _) = delta_app().await;
     let (s, _) = post(
         &app,
         &delta_tables(),
-        json!({"name": "ok", "location": "s3://b/12345", "partition-columns": ["a"]}),
+        with(
+            delta_body("ok", "s3://b/12345"),
+            "partition-columns",
+            json!(["a"]),
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
 
-    let (s, b) = post(
-        &app,
-        &delta_tables(),
-        json!({"name": "d1", "location": "s3://b/123456"}),
-    )
-    .await;
+    let (s, b) = post(&app, &delta_tables(), delta_body("d1", "s3://b/123456")).await;
     assert_rejected(s, &b, "max-storage-location-bytes");
     let (s, b) = post(
         &app,
         &delta_tables(),
-        json!({"name": "d2", "partition-columns": ["a", "b"]}),
+        with(
+            delta_body("d2", "s3://b/d2"),
+            "partition-columns",
+            json!(["a", "b"]),
+        ),
     )
     .await;
     assert_rejected(s, &b, "max-partition-columns");
     let (s, b) = post(
         &app,
         &delta_tables(),
-        json!({"name": "d3", "properties": {"a": "", "b": "", "c": ""}}),
+        with(
+            delta_body("d3", "s3://b/d3"),
+            "properties",
+            json!({"a": "", "b": "", "c": ""}),
+        ),
     )
     .await;
     assert_rejected(s, &b, "max-properties");
@@ -373,8 +394,9 @@ async fn delta_create_limits() {
 
 #[tokio::test]
 async fn delta_update_rejects_whole_request_before_writing() {
-    let app = app().await;
-    post(&app, &delta_tables(), json!({"name": "t"})).await;
+    let (app, _) = delta_app().await;
+    let (s, b) = post(&app, &delta_tables(), delta_body("t", "s3://b/t")).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
     let uri = format!("{}/t", delta_tables());
 
     // The first update is fine, the second is over: neither is applied.
@@ -448,7 +470,11 @@ async fn delta_create_checks_the_schema() {
     let (app, _) = delta_app().await;
     let create = |name: &str, columns: Value| {
         let app = app.clone();
-        let body = json!({"name": name, "columns": columns});
+        let body = with(
+            delta_body(name, &format!("s3://b/{name}")),
+            "columns",
+            columns,
+        );
         async move { post(&app, &delta_tables(), body).await }
     };
     let (s, b) = create("ok", delta_schema(&["abcd"])).await;
@@ -467,13 +493,8 @@ async fn delta_create_checks_the_schema() {
 
 #[tokio::test]
 async fn delta_set_columns_is_bounded_and_writes_nothing_when_over() {
-    let (app, pool) = delta_app().await;
-    let (s, b) = post(
-        &app,
-        &delta_tables(),
-        json!({"name": "t", "columns": delta_schema(&["a"])}),
-    )
-    .await;
+    let (app, _) = delta_app().await;
+    let (s, b) = post(&app, &delta_tables(), delta_body("t", "s3://b/t")).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let uri = format!("{}/t", delta_tables());
     let set = |columns: Value| json!({"updates": [{"action": "set-columns", "columns": columns}]});
@@ -486,26 +507,16 @@ async fn delta_set_columns_is_bounded_and_writes_nothing_when_over() {
         let (s, b) = post(&app, &uri, set(columns)).await;
         assert_rejected(s, &b, setting);
     }
-    // set-columns stores the schema as the `__delta_schema__` property
-    // (the Delta API doesn't serve it back).
-    let (_, t) = get(&app, &format!("{UC}/tables/c.s.t")).await;
-    let id: uuid::Uuid = t["table_id"].as_str().unwrap().parse().unwrap();
-    let stored = || async {
-        uc_db::repos::property::get_for_entity(&pool, id, "table")
-            .await
-            .unwrap()
-            .get("__delta_schema__")
-            .cloned()
+    // A rejected set-columns writes nothing.
+    let columns = || async {
+        let (_, t) = get(&app, &uri).await;
+        t["metadata"]["columns"].clone()
     };
-    assert_eq!(
-        stored().await,
-        None,
-        "a rejected set-columns writes nothing"
-    );
+    assert_eq!(columns().await, delta_schema(&["a"]));
 
     let (s, b) = post(&app, &uri, set(delta_schema(&["abcd"]))).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert!(stored().await.unwrap().contains("abcd"));
+    assert_eq!(columns().await, delta_schema(&["abcd"]));
 }
 
 // ── Commits API ──────────────────────────────────────────────────────────────

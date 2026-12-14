@@ -400,7 +400,10 @@ async fn delta_table_credentials_local() {
         &app,
         &format!("{DELTA}/catalogs/misc_cat/schemas/misc_sch/tables"),
         json!({
-            "name":"dc_t","location":"/tmp/dc","table-type":"EXTERNAL"
+            "name":"dc_t","location":"/tmp/dc","table-type":"EXTERNAL",
+            "columns": {"type": "struct", "fields": []},
+            "protocol": {"min-reader-version": 1, "min-writer-version": 2},
+            "last-commit-timestamp-ms": 1
         }),
     )
     .await;

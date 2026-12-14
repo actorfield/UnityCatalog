@@ -58,47 +58,7 @@ pub async fn create(
 
             // If caller provided a staging location, find and commit the staging table
             let (table_id, resolved_loc) = if !storage_loc.is_empty() {
-                // Commit the staging table — find by location, validate caller owns it
-                let staging = staging::get_by_location(&state.pool, storage_loc)
-                    .await
-                    .map_err(|_| {
-                        UcError::new(
-                            ErrorCode::NotFound,
-                            format!(
-                                "No staging table found at location '{}'. \
-                                 Create a staging table first via POST /staging-tables.",
-                                storage_loc
-                            ),
-                        )
-                    })?;
-
-                if staging.stage_committed {
-                    return Err(UcError::new(
-                        ErrorCode::FailedPrecondition,
-                        format!(
-                            "Staging table at '{}' has already been committed.",
-                            storage_loc
-                        ),
-                    ));
-                }
-
-                // Validate caller owns the staging table
-                if state.auth_enabled {
-                    let user = get_user(&state, &claims).await?;
-                    if !state
-                        .authorizer
-                        .authorize(user.id, staging.id, Privilege::Owner)
-                        .await?
-                    {
-                        return Err(UcError::permission_denied(
-                            "Only the staging table creator can commit it into a MANAGED table",
-                        ));
-                    }
-                }
-
-                // Mark staging as committed — use staging UUID as table ID (Java behaviour)
-                staging::mark_committed(&state.pool, staging.id, now).await?;
-                (staging.id, staging.staging_location.clone())
+                claim_staging(&state, &claims, storage_loc, now).await?
             } else {
                 // No staging location provided — auto-derive from storage_root hierarchy
                 let root = managed_storage::resolve_storage_root(
@@ -393,6 +353,58 @@ fn to_table_info(
         full_name: Some(full_name),
         view_definition: r.view_definition,
     }
+}
+
+/// The staging table at `location`, committed into a MANAGED table by its
+/// creator: its id (the table takes it) and location. A staging table commits
+/// once.
+pub(crate) async fn claim_staging(
+    state: &AppState,
+    claims: &UcClaims,
+    storage_loc: &str,
+    now: i64,
+) -> Result<(Uuid, String), UcError> {
+    // Commit the staging table — find by location, validate caller owns it
+    let staging = staging::get_by_location(&state.pool, storage_loc)
+        .await
+        .map_err(|_| {
+            UcError::new(
+                ErrorCode::NotFound,
+                format!(
+                    "No staging table found at location '{}'. \
+                                 Create a staging table first via POST /staging-tables.",
+                    storage_loc
+                ),
+            )
+        })?;
+
+    if staging.stage_committed {
+        return Err(UcError::new(
+            ErrorCode::FailedPrecondition,
+            format!(
+                "Staging table at '{}' has already been committed.",
+                storage_loc
+            ),
+        ));
+    }
+
+    // Validate caller owns the staging table
+    if state.auth_enabled {
+        let user = get_user(state, claims).await?;
+        if !state
+            .authorizer
+            .authorize(user.id, staging.id, Privilege::Owner)
+            .await?
+        {
+            return Err(UcError::permission_denied(
+                "Only the staging table creator can commit it into a MANAGED table",
+            ));
+        }
+    }
+
+    // Mark staging as committed — use staging UUID as table ID (Java behaviour)
+    staging::mark_committed(&state.pool, staging.id, now).await?;
+    Ok((staging.id, staging.staging_location.clone()))
 }
 
 /// The stored rows for a table's columns, in the order given.

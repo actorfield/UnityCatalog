@@ -1,4 +1,6 @@
+pub mod columns;
 pub mod config;
+pub mod contract;
 pub mod credentials;
 pub mod tables;
 use crate::{error_ext::inject_delta_format, state::AppState};

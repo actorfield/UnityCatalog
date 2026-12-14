@@ -226,7 +226,7 @@ const ROUTES: &[Route] = &[
     r(
         "GET",
         "/api/2.1/unity-catalog/delta/v1/config",
-        Open("lists the endpoints served and reads no catalog data"),
+        Until21(&Denied),
     ),
     r(
         "POST",
@@ -642,6 +642,8 @@ fn request(template: &str, method: &str, ids: &Value) -> (String, Option<Value>)
             || template.ends_with("/models"))
     {
         format!("{path}?catalog_name={SECRET}&schema_name={SECRET}")
+    } else if template.ends_with("/delta/v1/config") {
+        format!("{path}?catalog={SECRET}")
     } else if template.ends_with("/credentials") && template.contains("/delta/v1/catalogs/") {
         format!("{path}?operation=READ_WRITE")
     } else if template.ends_with("/temporary-path-credentials") && template.contains("/delta/") {
@@ -699,9 +701,13 @@ async fn delta_table_exists_is_refused_to_an_ungranted_caller() {
         setup(&rbac).await;
         let path = format!("{UC}/delta/v1/catalogs/{SECRET}/schemas/{SECRET}/tables/{SECRET}");
         let (s, _) = rbac.call(ADMIN, "HEAD", &path, None).await;
-        assert_eq!(s, StatusCode::OK, "{model:?}: the admin");
+        assert_eq!(s, StatusCode::NO_CONTENT, "{model:?}: the admin");
         let (s, _) = rbac.call(STRANGER, "HEAD", &path, None).await;
-        assert_eq!(s, StatusCode::FORBIDDEN, "{model:?}: a caller with no grants");
+        assert_eq!(
+            s,
+            StatusCode::FORBIDDEN,
+            "{model:?}: a caller with no grants"
+        );
     }
 }
 
