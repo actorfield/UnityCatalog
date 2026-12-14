@@ -175,7 +175,10 @@ const ROUTES: &[Route] = &[
     r(
         "GET",
         "/api/2.1/unity-catalog/permissions/:securable_type/*full_name",
-        Open("as upstream: any authenticated caller may read grants"),
+        Open(
+            "lists only the grants the caller holds, or all of them to those who manage the \
+             securable (tests/test_permissions_filter.rs); an unknown name is a 404",
+        ),
     ),
     r(
         "PATCH",
