@@ -386,7 +386,6 @@ async fn main() -> anyhow::Result<()> {
     .with_authz_model(args.authz_model);
 
     // ── 9. Router assembly ────────────────────────────────────────────────────
-    // /delta/v1 is not served: its handlers don't authorize the caller.
     let app = uc_api::api_router(state.clone())
         // Outermost, so every request gets a span that the store and S3 spans
         // hang off. Without a parent span the store timings arrive orphaned and

@@ -30,18 +30,18 @@ use uc_types::Privilege;
 use uuid::Uuid;
 
 /// As upstream: the most commits a table may hold that are not yet backfilled.
-const MAX_UNBACKFILLED: i64 = 10;
+pub(crate) const MAX_UNBACKFILLED: i64 = 10;
 
 /// The unbackfilled part of a table's commit log.
-struct Log {
-    latest: i64,
+pub(crate) struct Log {
+    pub(crate) latest: i64,
     /// Newest backfilled version; `first - 1` when none is marked.
-    backfilled: i64,
+    pub(crate) backfilled: i64,
     /// Ascending.
-    unbackfilled: Vec<DeltaCommitRow>,
+    pub(crate) unbackfilled: Vec<DeltaCommitRow>,
 }
 
-async fn read_log(state: &AppState, table_id: Uuid) -> Result<Option<Log>, UcError> {
+pub(crate) async fn read_log(state: &AppState, table_id: Uuid) -> Result<Option<Log>, UcError> {
     let Some(latest) = delta::latest_version(&state.pool, table_id).await? else {
         return Ok(None);
     };
@@ -64,7 +64,7 @@ async fn read_log(state: &AppState, table_id: Uuid) -> Result<Option<Log>, UcErr
     }))
 }
 
-fn info(r: &DeltaCommitRow) -> DeltaCommitInfo {
+pub(crate) fn info(r: &DeltaCommitRow) -> DeltaCommitInfo {
     DeltaCommitInfo {
         version: r.commit_version,
         timestamp: r.commit_timestamp,
@@ -174,6 +174,24 @@ fn validate(req: &DeltaCommit) -> Result<(), UcError> {
         }
         return Ok(());
     };
+    validate_info(ci)?;
+    if let Some(m) = &req.metadata {
+        let has_props = m
+            .properties
+            .as_ref()
+            .is_some_and(|p| !p.properties.is_empty());
+        let has_schema = m.schema.as_ref().is_some_and(|s| !s.columns.is_empty());
+        if m.description.is_none() && !has_props && !has_schema {
+            return Err(UcError::invalid_argument(
+                "At least one of description, properties, or schema must be set in commit.metadata",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A commit's own fields: positive numbers, and a bare file name.
+pub(crate) fn validate_info(ci: &DeltaCommitInfo) -> Result<(), UcError> {
     for (field, value) in [
         ("version", ci.version),
         ("timestamp", ci.timestamp),
@@ -194,18 +212,6 @@ fn validate(req: &DeltaCommit) -> Result<(), UcError> {
         return Err(UcError::invalid_argument(
             "Field must be a single file name without path separators: file_name",
         ));
-    }
-    if let Some(m) = &req.metadata {
-        let has_props = m
-            .properties
-            .as_ref()
-            .is_some_and(|p| !p.properties.is_empty());
-        let has_schema = m.schema.as_ref().is_some_and(|s| !s.columns.is_empty());
-        if m.description.is_none() && !has_props && !has_schema {
-            return Err(UcError::invalid_argument(
-                "At least one of description, properties, or schema must be set in commit.metadata",
-            ));
-        }
     }
     Ok(())
 }
@@ -253,7 +259,11 @@ async fn apply_metadata(state: &AppState, t: &TableRow, m: &DeltaMetadata) -> Re
     .await
 }
 
-async fn insert(state: &AppState, table_id: Uuid, ci: &DeltaCommitInfo) -> Result<(), UcError> {
+pub(crate) async fn insert(
+    state: &AppState,
+    table_id: Uuid,
+    ci: &DeltaCommitInfo,
+) -> Result<(), UcError> {
     delta::insert(
         &state.pool,
         &DeltaCommitRow {
@@ -269,6 +279,95 @@ async fn insert(state: &AppState, table_id: Uuid, ci: &DeltaCommitInfo) -> Resul
     )
     .await
     .map(drop)
+}
+
+/// What accepting a commit request did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Accepted {
+    /// A new commit was recorded.
+    Recorded,
+    /// The commit was already accepted, same version and file: nothing changed.
+    Replayed,
+    /// Only a backfill was reported.
+    BackfillOnly,
+}
+
+/// The commit rules both commit APIs share: the next version only, a replay
+/// of the accepted commit succeeds, at most [`MAX_UNBACKFILLED`] unbackfilled
+/// commits, and a backfill never past the latest version. `log` is the
+/// table's commit log, `None` before its first commit.
+pub(crate) async fn accept(
+    state: &AppState,
+    t: &TableRow,
+    commit_info: Option<&DeltaCommitInfo>,
+    backfill: Option<i64>,
+    log: Option<Log>,
+) -> Result<Accepted, UcError> {
+    let Some(log) = log else {
+        // The table's first commit.
+        let Some(ci) = commit_info else {
+            return Err(UcError::invalid_argument(
+                "Field can not be null: commit_info in onboarding commit",
+            ));
+        };
+        insert(state, t.id, ci).await?;
+        return Ok(Accepted::Recorded);
+    };
+
+    if backfill.is_some_and(|b| b > log.latest) {
+        return Err(UcError::invalid_argument(format!(
+            "Latest backfilled version {} cannot be greater than the last commit version = {}",
+            backfill.unwrap_or_default(),
+            log.latest
+        )));
+    }
+    let mut accepted = Accepted::BackfillOnly;
+    if let Some(ci) = commit_info {
+        if ci.version <= log.latest {
+            // Taken: a replay of the accepted commit succeeds, anything else conflicts.
+            let taken =
+                delta::list_for_table(&state.pool, t.id, Some(ci.version), Some(ci.version))
+                    .await?;
+            return match taken.first() {
+                Some(r) if r.commit_filename == ci.file_name => Ok(Accepted::Replayed),
+                Some(r) => Err(UcError::new(
+                    ErrorCode::CommitVersionConflict,
+                    format!(
+                        "Commit version already accepted. Version {} was accepted with commit \
+                         file {}, but the request carried {}.",
+                        ci.version, r.commit_filename, ci.file_name
+                    ),
+                )),
+                None => Err(UcError::new(
+                    ErrorCode::CommitVersionConflict,
+                    format!(
+                        "Commit version {} already exists for this table",
+                        ci.version
+                    ),
+                )),
+            };
+        }
+        if ci.version > log.latest + 1 {
+            return Err(UcError::invalid_argument(format!(
+                "Commit version must be the next version after the latest commit {}, but got {}",
+                log.latest, ci.version
+            )));
+        }
+        let backfilled = backfill.map_or(log.backfilled, |b| b.max(log.backfilled));
+        if ci.version - backfilled > MAX_UNBACKFILLED {
+            return Err(UcError::new(
+                ErrorCode::ResourceExhausted,
+                format!("Max number of commits per table reached: {}", t.id),
+            ));
+        }
+        // A concurrent commit to the same version loses here with a 409.
+        insert(state, t.id, ci).await?;
+        accepted = Accepted::Recorded;
+    }
+    if let Some(b) = backfill.filter(|b| *b > log.backfilled) {
+        delta::mark_backfilled(&state.pool, t.id, b).await?;
+    }
+    Ok(accepted)
 }
 
 pub async fn commit(
@@ -301,73 +400,11 @@ pub async fn commit(
     }
     let backfill = req.latest_backfilled_version;
 
-    let Some(log) = read_log(&state, t.id).await? else {
-        // The table's first commit.
-        let Some(ci) = &req.commit_info else {
-            return Err(UcError::invalid_argument(
-                "Field can not be null: commit_info in onboarding commit",
-            ));
-        };
-        insert(&state, t.id, ci).await?;
+    let log = read_log(&state, t.id).await?;
+    if accept(&state, &t, req.commit_info.as_ref(), backfill, log).await? == Accepted::Recorded {
         if let Some(m) = &req.metadata {
             apply_metadata(&state, &t, m).await?;
         }
-        return Ok(Json(serde_json::json!({})));
-    };
-
-    if backfill.is_some_and(|b| b > log.latest) {
-        return Err(UcError::invalid_argument(format!(
-            "Latest backfilled version {} cannot be greater than the last commit version = {}",
-            backfill.unwrap_or_default(),
-            log.latest
-        )));
-    }
-    if let Some(ci) = &req.commit_info {
-        if ci.version <= log.latest {
-            // Taken: a replay of the accepted commit succeeds, anything else conflicts.
-            let taken =
-                delta::list_for_table(&state.pool, t.id, Some(ci.version), Some(ci.version))
-                    .await?;
-            return match taken.first() {
-                Some(r) if r.commit_filename == ci.file_name => Ok(Json(serde_json::json!({}))),
-                Some(r) => Err(UcError::new(
-                    ErrorCode::CommitVersionConflict,
-                    format!(
-                        "Commit version already accepted. Version {} was accepted with commit \
-                         file {}, but the request carried {}.",
-                        ci.version, r.commit_filename, ci.file_name
-                    ),
-                )),
-                None => Err(UcError::new(
-                    ErrorCode::CommitVersionConflict,
-                    format!(
-                        "Commit version {} already exists for this table",
-                        ci.version
-                    ),
-                )),
-            };
-        }
-        if ci.version > log.latest + 1 {
-            return Err(UcError::invalid_argument(format!(
-                "Commit version must be the next version after the latest commit {}, but got {}",
-                log.latest, ci.version
-            )));
-        }
-        let backfilled = backfill.map_or(log.backfilled, |b| b.max(log.backfilled));
-        if ci.version - backfilled > MAX_UNBACKFILLED {
-            return Err(UcError::new(
-                ErrorCode::ResourceExhausted,
-                format!("Max number of commits per table reached: {}", t.id),
-            ));
-        }
-        // A concurrent commit to the same version loses here with a 409.
-        insert(&state, t.id, ci).await?;
-        if let Some(m) = &req.metadata {
-            apply_metadata(&state, &t, m).await?;
-        }
-    }
-    if let Some(b) = backfill.filter(|b| *b > log.backfilled) {
-        delta::mark_backfilled(&state.pool, t.id, b).await?;
     }
     Ok(Json(serde_json::json!({})))
 }

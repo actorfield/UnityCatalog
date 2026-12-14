@@ -7,9 +7,8 @@ TABLE IF NOT EXISTS on it must all fail with 403 PERMISSION_DENIED -- not 404,
 which the connector reads as "no such table" and would answer by trying to
 create it.
 
-External, not managed, for now: creating and writing a managed table from
-Spark needs client-compatibility fixes on the server, tracked separately.
-Switch the table to managed once they land.
+The managed table is made twice: through the catalog API (staging tables and
+the commits API), and through the Delta REST API, the connector's default.
 
 Expects uc-server, its OIDC issuer (oidc_stub.py) and the object store to be
 running already; run.sh starts them. Configuration comes from the
@@ -56,8 +55,10 @@ def must(sub, method, path, body=None):
     return data
 
 
-def session(sub):
-    """A Spark session whose UC catalog authenticates as `sub`."""
+def session(sub, delta_rest=False):
+    """A Spark session whose UC catalog authenticates as `sub`. By default
+    through the catalog API (staging tables and the commits API); with
+    `delta_rest`, through the Delta REST API, the connector's default."""
     active = SparkSession.getActiveSession()
     if active is not None:
         active.stop()
@@ -73,9 +74,7 @@ def session(sub):
         .config(f"spark.sql.catalog.{CATALOG}", "io.unitycatalog.spark.UCSingleCatalog")
         .config(f"spark.sql.catalog.{CATALOG}.uri", UC_URI)
         .config(f"spark.sql.catalog.{CATALOG}.token", mint(sub))
-        # Through the UC REST API (staging tables and the commits API), not
-        # the Delta REST API, which this server doesn't serve yet.
-        .config(f"spark.sql.catalog.{CATALOG}.deltaRestApi.enabled", "false")
+        .config(f"spark.sql.catalog.{CATALOG}.deltaRestApi.enabled", str(delta_rest).lower())
         .config("spark.ui.enabled", "false")
         .getOrCreate()
     )
@@ -215,11 +214,60 @@ def managed():
     )
 
 
+DELTA_MANAGED = f"{CATALOG}.{SCHEMA}.delta_managed_events"
+
+
+def managed_delta_rest():
+    """The same managed table through the Delta REST API, with the
+    connector's default settings: staging table, create, commits, load and
+    schema changes, all as the writer; none of it open to the outsider."""
+    spark = session(WRITER, delta_rest=True)
+    spark.sql(f"CREATE TABLE {DELTA_MANAGED} (id INT, name STRING) USING delta")
+    print(f"ok   delta rest: created managed table {DELTA_MANAGED}")
+    spark.sql(f"INSERT INTO {DELTA_MANAGED} VALUES (1, 'a'), (2, 'b')")
+    spark.sql(f"INSERT INTO {DELTA_MANAGED} VALUES (3, 'c')")
+    spark = session(WRITER, delta_rest=True)
+    rows = sorted(tuple(r) for r in spark.sql(f"SELECT id, name FROM {DELTA_MANAGED}").collect())
+    assert rows == [(1, "a"), (2, "b"), (3, "c")], rows
+    print("ok   delta rest: two inserts, read back 3 rows in a new session")
+
+    spark.sql(f"ALTER TABLE {DELTA_MANAGED} ADD COLUMNS (note STRING)")
+    spark.sql(f"INSERT INTO {DELTA_MANAGED} VALUES (4, 'd', 'n')")
+    spark = session(WRITER, delta_rest=True)
+    cols = [r[0] for r in spark.sql(f"DESCRIBE {DELTA_MANAGED}").collect()]
+    assert cols[:3] == ["id", "name", "note"], cols
+    assert spark.sql(f"SELECT count(*) FROM {DELTA_MANAGED}").collect()[0][0] == 4
+    print("ok   delta rest: added a column, wrote with it, read it back")
+
+    # The catalog API sees the same table: its schema and type.
+    table = must(WRITER, "GET", f"/tables/{DELTA_MANAGED}")
+    assert table["table_type"] == "MANAGED" and table["owner"] == WRITER, table
+    names = [c["name"] for c in table["columns"]]
+    assert names == ["id", "name", "note"], names
+    print("ok   delta rest: the catalog API lists the table with its columns")
+
+    spark = session(OUTSIDER, delta_rest=True)
+    expect_denied(
+        "outsider: delta rest SELECT", lambda: spark.sql(f"SELECT * FROM {DELTA_MANAGED}").collect()
+    )
+    expect_denied(
+        "outsider: delta rest INSERT",
+        lambda: spark.sql(f"INSERT INTO {DELTA_MANAGED} VALUES (9, 'x')"),
+    )
+
+    # Not DROP TABLE: the connector drops through the catalog API, whose
+    # empty 200 it fails to parse (tracked separately).
+    must(WRITER, "DELETE", f"/tables/{DELTA_MANAGED}")
+    assert rest(WRITER, "GET", f"/tables/{DELTA_MANAGED}")[0] == 404
+    print("ok   delta rest: deleted the table")
+
+
 def main():
     setup()
     as_writer()
     as_outsider()
     managed()
+    managed_delta_rest()
     spark = SparkSession.getActiveSession()
     if spark is not None:
         spark.stop()

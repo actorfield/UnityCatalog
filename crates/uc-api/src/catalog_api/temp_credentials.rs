@@ -22,37 +22,84 @@ pub async fn table_credentials(
     Extension(claims): Extension<Arc<UcClaims>>,
     Json(req): Json<GenerateTemporaryTableCredential>,
 ) -> Result<Json<TemporaryCredentials>, UcError> {
-    let table = table::get_by_id(&state.pool, req.table_id).await?;
-    refuse_path_operation(&req.operation)?;
+    Ok(Json(
+        vend_table(&state, &claims, req.table_id, &req.operation).await?,
+    ))
+}
+
+/// A table's credentials, as `temporary-table-credentials` and the Delta API's
+/// table credentials both give them: SELECT to read, MODIFY to write.
+pub(crate) async fn vend_table(
+    state: &AppState,
+    claims: &UcClaims,
+    table_id: uuid::Uuid,
+    operation: &uc_openapi::catalog::CredentialOperation,
+) -> Result<TemporaryCredentials, UcError> {
+    let table = table::get_by_id(&state.pool, table_id).await?;
+    refuse_path_operation(operation)?;
 
     if state.auth_enabled {
-        let user = get_user(&state, &claims).await?;
-        let (priv_needed, data) = match req.operation {
+        let user = get_user(state, claims).await?;
+        let (priv_needed, data) = match operation {
             uc_openapi::catalog::CredentialOperation::Read => {
                 (Privilege::Select, upstream::TABLE_READERS)
             }
             _ => (Privilege::Modify, upstream::TABLE_WRITERS),
         };
-        if !holds_any(&state, user.id, table.id, &[priv_needed]).await? {
+        if !holds_any(state, user.id, table.id, &[priv_needed]).await? {
             return Err(UcError::permission_denied(
                 "Insufficient privileges on table",
             ));
         }
         // VEND_TABLE_CREDENTIAL: a privilege on the table itself, not only
         // ownership of its schema or catalog.
-        let place = Place::of_object(&state, table.schema_id, table.id).await?;
-        upstream::require(&state, user.id, Check::Data(place, data)).await?;
+        let place = Place::of_object(state, table.schema_id, table.id).await?;
+        upstream::require(state, user.id, Check::Data(place, data)).await?;
     }
 
     let url = table.url.unwrap_or_default();
+    let ctx = build_ctx(&url, to_internal_op(operation), Some(table_id), state).await?;
+    state.credential_vendor.vend(&ctx).await
+}
+
+/// A staging table's credentials, for its creator only: the Delta API's
+/// staging-table credentials. Always read-write, the client writes the table's
+/// first commit.
+pub(crate) async fn vend_staging(
+    state: &AppState,
+    claims: &UcClaims,
+    staging_id: uuid::Uuid,
+) -> Result<(String, TemporaryCredentials), UcError> {
+    let staging = uc_db::repos::staging::get_by_id(&state.pool, staging_id).await?;
+    if state.auth_enabled {
+        let user = get_user(state, claims).await?;
+        if !state
+            .authorizer
+            .authorize(user.id, staging.id, Privilege::Owner)
+            .await?
+        {
+            return Err(UcError::permission_denied(
+                "Only the staging table creator can get its credentials",
+            ));
+        }
+    }
+    // From the commit on, the location is the table's: its credentials, with
+    // the table's checks, are the only way to it.
+    if staging.stage_committed {
+        return Err(UcError::new(
+            ErrorCode::FailedPrecondition,
+            "The staging table has been committed; ask for the table's credentials.",
+        ));
+    }
     let ctx = build_ctx(
-        &url,
-        to_internal_op(&req.operation),
-        Some(req.table_id),
-        &state,
+        &staging.staging_location,
+        CredentialOperation::ReadWrite,
+        Some(staging.id),
+        state,
     )
     .await?;
-    Ok(Json(state.credential_vendor.vend(&ctx).await?))
+    let creds = state.credential_vendor.vend(&ctx).await?;
+    Ok((staging.staging_location, creds))
 }
 
 pub async fn volume_credentials(
@@ -201,15 +248,29 @@ pub async fn path_credentials(
     Extension(claims): Extension<Arc<UcClaims>>,
     Json(req): Json<GenerateTemporaryPathCredential>,
 ) -> Result<Json<TemporaryCredentials>, UcError> {
-    validate_location(&req.url)?;
-    if let Some(v) = &req.version_id {
-        validate_version_id(v, &req.operation)?;
+    Ok(Json(
+        vend_path(&state, &claims, &req.url, &req.operation, req.version_id).await?,
+    ))
+}
+
+/// A path's credentials, as `temporary-path-credentials` and the Delta API's
+/// path credentials both give them.
+pub(crate) async fn vend_path(
+    state: &AppState,
+    claims: &UcClaims,
+    url: &str,
+    operation: &uc_openapi::catalog::CredentialOperation,
+    version_id: Option<String>,
+) -> Result<TemporaryCredentials, UcError> {
+    validate_location(url)?;
+    if let Some(v) = &version_id {
+        validate_version_id(v, operation)?;
     }
     let mut grant = PathGrant::Securable;
     if state.auth_enabled {
-        let user = get_user(&state, &claims).await?;
+        let user = get_user(state, claims).await?;
         use uc_openapi::catalog::CredentialOperation as Op;
-        let access = match req.operation {
+        let access = match operation {
             Op::Read | Op::PathRead => PathAccess::Read,
             Op::ReadWrite | Op::PathReadWrite => PathAccess::Write,
             Op::PathCreateTable => PathAccess::CreateTable,
@@ -220,10 +281,10 @@ pub async fn path_credentials(
                 ))
             }
         };
-        grant = authorize_path(&state, user.id, &req.url, access).await?;
+        grant = authorize_path(state, user.id, url, access).await?;
     }
 
-    let op = match (grant, to_internal_op(&req.operation)) {
+    let op = match (grant, to_internal_op(operation)) {
         // Authorized by a file object only: that key and its versions, and
         // no delete, which on a versioned bucket would hide it from everyone.
         (PathGrant::FileObject, CredentialOperation::Read) => CredentialOperation::ReadVersions,
@@ -235,9 +296,9 @@ pub async fn path_credentials(
         (PathGrant::FileObject, _) => CredentialOperation::WriteVersions,
         (PathGrant::Securable, op) => op,
     };
-    let mut ctx = build_ctx(&req.url, op, None, &state).await?;
-    ctx.version_id = req.version_id;
-    Ok(Json(state.credential_vendor.vend(&ctx).await?))
+    let mut ctx = build_ctx(url, op, None, state).await?;
+    ctx.version_id = version_id;
+    state.credential_vendor.vend(&ctx).await
 }
 
 /// A version id names one version of one object, for a read only: a write

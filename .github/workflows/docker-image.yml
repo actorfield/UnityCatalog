@@ -77,8 +77,9 @@ jobs:
 
   # The official Unity Catalog Spark connector against this server with
   # authorization on: a user with access creates, writes and reads a Delta
-  # table; a user without gets 403 (tests/spark/spark_rbac.py). Under both
-  # authorization models (#21).
+  # table, through the catalog API and through the Delta REST API; a user
+  # without gets 403 (tests/spark/spark_rbac.py). Under both authorization
+  # models (#21).
   spark:
     runs-on: ubuntu-latest
     strategy:

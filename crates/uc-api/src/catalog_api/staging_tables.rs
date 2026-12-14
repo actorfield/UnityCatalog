@@ -31,21 +31,8 @@ pub async fn create(
     let id = Uuid::now_v7();
     let now = now_ms();
 
-    // Derive staging location from storage_root hierarchy (schema → catalog → error)
-    let staging_location = match managed_storage::resolve_storage_root(
-        &state.pool,
-        &req.catalog_name,
-        &req.schema_name,
-    )
-    .await
-    {
-        Ok(root) => managed_storage::staging_table_location(&root, schema.id, id),
-        // Fall back to local temp path if no storage root configured (dev mode)
-        Err(_) => format!(
-            "file:///tmp/uc/staging/{}/{}/{}",
-            req.catalog_name, req.schema_name, id
-        ),
-    };
+    let staging_location =
+        staging_location(&state, &req.catalog_name, &req.schema_name, schema.id, id).await;
 
     let row = StagingTableRow {
         id,
@@ -81,4 +68,19 @@ pub async fn create(
         schema_name: req.schema_name,
         catalog_name: req.catalog_name,
     }))
+}
+
+/// Where a staging table's data goes: under the storage root of its schema or
+/// catalog, or a local temp path when none is configured (dev mode).
+pub(crate) async fn staging_location(
+    state: &AppState,
+    catalog: &str,
+    schema: &str,
+    schema_id: Uuid,
+    id: Uuid,
+) -> String {
+    match managed_storage::resolve_storage_root(&state.pool, catalog, schema).await {
+        Ok(root) => managed_storage::staging_table_location(&root, schema_id, id),
+        Err(_) => format!("file:///tmp/uc/staging/{catalog}/{schema}/{id}"),
+    }
 }
