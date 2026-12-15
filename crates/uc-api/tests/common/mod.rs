@@ -267,6 +267,8 @@ pub struct RbacApp {
     pub metastore_id: uuid::Uuid,
     /// Records every credential request that passed authorization.
     pub vendor: Arc<CloudCredentialVendor>,
+    /// The audit records every request has left.
+    pub audit: Arc<uc_api::audit::MemorySink>,
     pub model: AuthzModel,
 }
 
@@ -326,6 +328,8 @@ impl RbacApp {
             Some(oidc),
         )
         .with_authz_model(model);
+        let audit = Arc::new(uc_api::audit::MemorySink::default());
+        let state = state.with_audit(audit.clone());
         let vendor = state.credential_vendor.clone();
         // Exactly what the server serves.
         let app = uc_api::api_router(state);
@@ -335,6 +339,7 @@ impl RbacApp {
             authorizer,
             metastore_id: metastore.id,
             vendor,
+            audit,
             model,
         }
     }

@@ -17,6 +17,22 @@ use uc_openapi::catalog::{
 };
 use uc_types::{Privilege, UriScheme};
 
+/// Vend, and say in the audit record where the credentials reach, once they
+/// are given: a refused or failed vend names no path.
+async fn vend(state: &AppState, ctx: &CredentialContext) -> Result<TemporaryCredentials, UcError> {
+    let creds = state.credential_vendor.vend(ctx).await?;
+    crate::audit::note("path", ctx.locations.join(","));
+    Ok(creds)
+}
+
+/// The operation as the client wrote it, for the audit record.
+fn op_name(op: &uc_openapi::catalog::CredentialOperation) -> String {
+    serde_json::to_value(op)
+        .ok()
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_else(|| format!("{op:?}"))
+}
+
 pub async fn table_credentials(
     State(state): State<AppState>,
     Extension(claims): Extension<Arc<UcClaims>>,
@@ -35,6 +51,8 @@ pub(crate) async fn vend_table(
     table_id: uuid::Uuid,
     operation: &uc_openapi::catalog::CredentialOperation,
 ) -> Result<TemporaryCredentials, UcError> {
+    crate::audit::note("object", format!("table:{table_id}"));
+    crate::audit::note("privileges", op_name(operation));
     let table = table::get_by_id(&state.pool, table_id).await?;
     refuse_path_operation(operation)?;
 
@@ -59,7 +77,7 @@ pub(crate) async fn vend_table(
 
     let url = table.url.unwrap_or_default();
     let ctx = build_ctx(&url, to_internal_op(operation), Some(table_id), state).await?;
-    state.credential_vendor.vend(&ctx).await
+    vend(state, &ctx).await
 }
 
 /// A staging table's credentials, for its creator only: the Delta API's
@@ -70,6 +88,8 @@ pub(crate) async fn vend_staging(
     claims: &UcClaims,
     staging_id: uuid::Uuid,
 ) -> Result<(String, TemporaryCredentials), UcError> {
+    crate::audit::note("object", format!("table:{staging_id}"));
+    crate::audit::note("privileges", "READ_WRITE");
     let staging = uc_db::repos::staging::get_by_id(&state.pool, staging_id).await?;
     if state.auth_enabled {
         let user = get_user(state, claims).await?;
@@ -98,7 +118,7 @@ pub(crate) async fn vend_staging(
         state,
     )
     .await?;
-    let creds = state.credential_vendor.vend(&ctx).await?;
+    let creds = vend(state, &ctx).await?;
     Ok((staging.staging_location, creds))
 }
 
@@ -107,6 +127,8 @@ pub async fn volume_credentials(
     Extension(claims): Extension<Arc<UcClaims>>,
     Json(req): Json<GenerateTemporaryVolumeCredential>,
 ) -> Result<Json<TemporaryCredentials>, UcError> {
+    crate::audit::note("object", format!("volume:{}", req.volume_id));
+    crate::audit::note("privileges", op_name(&req.operation));
     let volume = volume::get_by_id(&state.pool, req.volume_id).await?;
     refuse_path_operation(&req.operation)?;
 
@@ -135,7 +157,7 @@ pub async fn volume_credentials(
 
     let url = volume.storage_location.unwrap_or_default();
     let ctx = build_ctx(&url, to_internal_op(&req.operation), None, &state).await?;
-    Ok(Json(state.credential_vendor.vend(&ctx).await?))
+    Ok(Json(vend(&state, &ctx).await?))
 }
 
 /// Credentials for a function's managed location: `READ` needs EXECUTE or
@@ -152,6 +174,8 @@ pub async fn function_credentials(
     Json(req): Json<GenerateTemporaryFunctionCredential>,
 ) -> Result<Json<TemporaryCredentials>, UcError> {
     use uc_openapi::catalog::CredentialOperation as Op;
+    crate::audit::note("object", format!("function:{}", req.function_id));
+    crate::audit::note("privileges", op_name(&req.operation));
     let function = function::get_by_id(&state.pool, req.function_id).await?;
     let (op, needed, data): (_, &[Privilege], _) = match req.operation {
         Op::Read => (
@@ -186,7 +210,7 @@ pub async fn function_credentials(
         )
     })?;
     let ctx = build_ctx(&url, op, None, &state).await?;
-    Ok(Json(state.credential_vendor.vend(&ctx).await?))
+    Ok(Json(vend(&state, &ctx).await?))
 }
 
 pub async fn model_version_credentials(
@@ -195,10 +219,20 @@ pub async fn model_version_credentials(
     Json(req): Json<GenerateTemporaryModelVersionCredential>,
 ) -> Result<Json<TemporaryCredentials>, UcError> {
     use uc_db::repos::{model, schema};
+    crate::audit::note(
+        "name",
+        format!(
+            "{}.{}.{}",
+            req.catalog_name, req.schema_name, req.model_name
+        ),
+    );
+    crate::audit::note("version", req.version);
+    crate::audit::note("privileges", op_name(&req.operation));
     refuse_path_operation(&req.operation)?;
     let schema = schema::get_by_full_name(&state.pool, &req.catalog_name, &req.schema_name).await?;
     let model =
         model::get_model_by_schema_and_name(&state.pool, schema.id, &req.model_name).await?;
+    crate::audit::note("object", format!("model:{}", model.id));
     // Model versions are i32 in the store. `as i32` silently wrapped, so a
     // request for version 4294967301 returned credentials for version 5.
     let requested = i32::try_from(req.version).map_err(|_| {
@@ -238,7 +272,7 @@ pub async fn model_version_credentials(
     }
     let url = version.url.or(model.url).unwrap_or_default();
     let ctx = build_ctx(&url, op, None, &state).await?;
-    Ok(Json(state.credential_vendor.vend(&ctx).await?))
+    Ok(Json(vend(&state, &ctx).await?))
 }
 
 /// Credentials for a path: see `locations::authorize_path`. With
@@ -262,6 +296,8 @@ pub(crate) async fn vend_path(
     operation: &uc_openapi::catalog::CredentialOperation,
     version_id: Option<String>,
 ) -> Result<TemporaryCredentials, UcError> {
+    crate::audit::note("object", format!("path:{url}"));
+    crate::audit::note("privileges", op_name(operation));
     validate_location(url)?;
     if let Some(v) = &version_id {
         validate_version_id(v, operation)?;
@@ -298,7 +334,7 @@ pub(crate) async fn vend_path(
     };
     let mut ctx = build_ctx(url, op, None, state).await?;
     ctx.version_id = version_id;
-    state.credential_vendor.vend(&ctx).await
+    vend(state, &ctx).await
 }
 
 /// A version id names one version of one object, for a read only: a write

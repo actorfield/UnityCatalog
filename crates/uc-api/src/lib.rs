@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod catalog_api;
 pub mod control_api;
 /// The Delta REST API. Not served: none of its handlers authorize the caller.
@@ -24,6 +25,11 @@ pub fn api_router(state: AppState) -> Router {
             "/",
             axum::routing::get(|| async { "Hello, Unity Catalog!" }),
         )
+        // Inside the auth layer, so the caller is known when it runs.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            audit::audit_middleware,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state,
             middleware::auth_middleware,

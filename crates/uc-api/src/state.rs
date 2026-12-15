@@ -25,6 +25,8 @@ pub struct AppState {
     /// The casbin model `authorizer` was built with, for checks that differ
     /// between the models.
     pub authz_model: AuthzModel,
+    /// Where audit records go; `None`: none are written. See [`crate::audit`].
+    pub audit: Option<Arc<dyn crate::audit::AuditSink>>,
 }
 
 impl AppState {
@@ -50,11 +52,17 @@ impl AppState {
             limits: Arc::new(Limits::default()),
             function_runtimes: Arc::from(Vec::new()),
             authz_model: AuthzModel::default(),
+            audit: None,
         }
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = Arc::new(limits);
+        self
+    }
+
+    pub fn with_audit(mut self, sink: Arc<dyn crate::audit::AuditSink>) -> Self {
+        self.audit = Some(sink);
         self
     }
 
