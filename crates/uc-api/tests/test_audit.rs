@@ -119,7 +119,15 @@ async fn a_grant_change_leaves_one_record_naming_who_got_what() {
     assert_eq!(e.len(), 1, "{e:?}");
     assert_eq!(e[0]["actor"], ADMIN);
     assert_eq!(e[0]["result"], "ok");
-    assert_eq!(e[0]["object"], "EXTERNAL_LOCATION:root");
+    // The same `type:id` form a vend records, with the name beside it.
+    assert!(
+        e[0]["object"]
+            .as_str()
+            .unwrap()
+            .starts_with("external_location:"),
+        "{e:?}"
+    );
+    assert_eq!(e[0]["name"], "root");
     assert_eq!(
         e[0]["changes"],
         json!([{"principal": GRANTEE, "add": ["READ_FILES"], "remove": []}])
@@ -192,4 +200,58 @@ async fn another_refused_request_is_recorded_and_an_ordinary_read_is_not() {
     assert_eq!(e[0]["method"], "DELETE");
     assert_eq!(e[0]["result"], "denied");
     assert_eq!(rbac.audit.events().len(), 1);
+}
+
+#[tokio::test]
+async fn reading_a_catalog_named_like_a_vend_route_leaves_no_record() {
+    let rbac = setup().await;
+    let (s, b) = rbac
+        .call(
+            ADMIN,
+            "POST",
+            &format!("{UC}/catalogs"),
+            Some(json!({"name": "temporary-x-credentials", "storage_root": "s3://bkt/t/"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, _) = rbac
+        .call(
+            ADMIN,
+            "GET",
+            &format!("{UC}/catalogs/temporary-x-credentials"),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(rbac.audit.events().is_empty(), "{:?}", rbac.audit.events());
+}
+
+#[tokio::test]
+async fn the_delta_credentials_routes_name_their_object_and_path() {
+    let rbac = setup().await;
+    let (s, b) = rbac
+        .call(
+            ADMIN,
+            "POST",
+            &format!("{UC}/external-locations"),
+            Some(json!({"name": "local", "url": "file:///data/", "credential_name": "cred"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = rbac
+        .call(
+            ADMIN,
+            "GET",
+            &format!(
+                "{DELTA}/temporary-path-credentials?location=file:///data/y.txt&operation=READ"
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let e = events(&rbac, "credentials.vend");
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert_eq!(e[0]["object"], "path:file:///data/y.txt");
+    assert_eq!(e[0]["path"], "file:///data/y.txt");
+    assert_eq!(e[0]["privileges"], "READ");
 }

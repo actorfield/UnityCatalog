@@ -88,6 +88,8 @@ pub(crate) async fn vend_staging(
     claims: &UcClaims,
     staging_id: uuid::Uuid,
 ) -> Result<(String, TemporaryCredentials), UcError> {
+    crate::audit::note("object", format!("table:{staging_id}"));
+    crate::audit::note("privileges", "READ_WRITE");
     let staging = uc_db::repos::staging::get_by_id(&state.pool, staging_id).await?;
     if state.auth_enabled {
         let user = get_user(state, claims).await?;
@@ -218,17 +220,19 @@ pub async fn model_version_credentials(
 ) -> Result<Json<TemporaryCredentials>, UcError> {
     use uc_db::repos::{model, schema};
     crate::audit::note(
-        "object",
+        "name",
         format!(
-            "model:{}.{}.{}:{}",
-            req.catalog_name, req.schema_name, req.model_name, req.version
+            "{}.{}.{}",
+            req.catalog_name, req.schema_name, req.model_name
         ),
     );
+    crate::audit::note("version", req.version);
     crate::audit::note("privileges", op_name(&req.operation));
     refuse_path_operation(&req.operation)?;
     let schema = schema::get_by_full_name(&state.pool, &req.catalog_name, &req.schema_name).await?;
     let model =
         model::get_model_by_schema_and_name(&state.pool, schema.id, &req.model_name).await?;
+    crate::audit::note("object", format!("model:{}", model.id));
     // Model versions are i32 in the store. `as i32` silently wrapped, so a
     // request for version 4294967301 returned credentials for version 5.
     let requested = i32::try_from(req.version).map_err(|_| {

@@ -260,10 +260,14 @@ pub async fn update(
     Json(req): Json<UpdatePermissions>,
 ) -> Result<Json<PermissionsList>, UcError> {
     let full_name = wildcard(full_name);
-    crate::audit::note(
-        "object",
-        format!("{}:{full_name}", securable_type.to_uppercase()),
-    );
+    // The same `type:id` form a vend records, so everything about one object
+    // is one query; the name as given is kept beside it.
+    let kind = match securable_type.to_lowercase().as_str() {
+        "registered_model" => "model".to_string(),
+        k => k.to_string(),
+    };
+    crate::audit::note("name", full_name.clone());
+    crate::audit::note("object", format!("{kind}:{full_name}"));
     crate::audit::note(
         "changes",
         serde_json::json!(req
@@ -276,6 +280,7 @@ pub async fn update(
     );
     let resource = resolve_resource(&state, &securable_type, &full_name).await?;
     let resource_id = resource.id();
+    crate::audit::note("object", format!("{kind}:{resource_id}"));
 
     if state.auth_enabled {
         let caller = get_user(&state, &claims).await?;

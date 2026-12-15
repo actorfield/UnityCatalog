@@ -70,6 +70,7 @@ pub async fn get_table_credentials(
     Path((catalog, schema, table)): Path<(String, String, String)>,
     Query(p): Query<OperationParam>,
 ) -> Result<Json<DeltaCredentialsResponse>, UcError> {
+    crate::audit::note("name", format!("{catalog}.{schema}.{table}"));
     let schema_row = uc_db::repos::schema::get_by_full_name(&state.pool, &catalog, &schema).await?;
     let row = table::get_by_schema_and_name(&state.pool, schema_row.id, &table).await?;
     let creds = vend_table(&state, &claims, row.id, &catalog_op(&p.operation)).await?;
