@@ -105,6 +105,13 @@ struct Args {
     #[arg(long, env = "UC_AUTHZ_MODEL", default_value = "cascade")]
     authz_model: AuthzModel,
 
+    /// Write one JSON line to stdout for each request that vends credentials,
+    /// changes grants, or is refused: time, caller, action, object, result and
+    /// request id. Off by default; it changes nothing until something reads
+    /// the lines. A record, not a gate: a failed write never fails a request.
+    #[arg(long, env = "UC_AUDIT_LOG", default_value_t = false)]
+    audit_log: bool,
+
     #[arg(long, default_value = "info")]
     log_level: String,
 
@@ -384,6 +391,11 @@ async fn main() -> anyhow::Result<()> {
     .with_limits(args.limits.into())
     .with_function_runtimes(args.function_runtimes)
     .with_authz_model(args.authz_model);
+    let state = if args.audit_log {
+        state.with_audit(Arc::new(uc_api::audit::StdoutSink))
+    } else {
+        state
+    };
 
     // ── 9. Router assembly ────────────────────────────────────────────────────
     let app = uc_api::api_router(state.clone())

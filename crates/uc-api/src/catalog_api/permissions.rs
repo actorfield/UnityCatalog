@@ -260,6 +260,20 @@ pub async fn update(
     Json(req): Json<UpdatePermissions>,
 ) -> Result<Json<PermissionsList>, UcError> {
     let full_name = wildcard(full_name);
+    crate::audit::note(
+        "object",
+        format!("{}:{full_name}", securable_type.to_uppercase()),
+    );
+    crate::audit::note(
+        "changes",
+        serde_json::json!(req
+            .changes
+            .iter()
+            .map(
+                |c| serde_json::json!({"principal": c.principal, "add": c.add, "remove": c.remove})
+            )
+            .collect::<Vec<_>>()),
+    );
     let resource = resolve_resource(&state, &securable_type, &full_name).await?;
     let resource_id = resource.id();
 
