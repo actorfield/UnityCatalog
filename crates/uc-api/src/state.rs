@@ -27,6 +27,10 @@ pub struct AppState {
     pub authz_model: AuthzModel,
     /// Where audit records go; `None`: none are written. See [`crate::audit`].
     pub audit: Option<Arc<dyn crate::audit::AuditSink>>,
+    /// MANAGE maintains a securable but neither changes its grants nor deletes
+    /// it: those take OWNER (on it or above) or a metastore admin. Off: as
+    /// upstream, MANAGE does both. See `catalog_api::helpers::require_owner_for`.
+    pub manage_without_owner_powers: bool,
 }
 
 impl AppState {
@@ -53,6 +57,7 @@ impl AppState {
             function_runtimes: Arc::from(Vec::new()),
             authz_model: AuthzModel::default(),
             audit: None,
+            manage_without_owner_powers: false,
         }
     }
 
@@ -63,6 +68,11 @@ impl AppState {
 
     pub fn with_audit(mut self, sink: Arc<dyn crate::audit::AuditSink>) -> Self {
         self.audit = Some(sink);
+        self
+    }
+
+    pub fn with_manage_without_owner_powers(mut self, on: bool) -> Self {
+        self.manage_without_owner_powers = on;
         self
     }
 

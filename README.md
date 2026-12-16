@@ -420,6 +420,12 @@ itself.
                           UC_FUNCTION_RUNTIMES). Unset: any.
 --authz-model             cascade (default) or upstream; see Authentication
                           (env UC_AUTHZ_MODEL)
+--manage-without-owner-powers
+                          MANAGE still maintains an object, but its grants can
+                          be changed, and it can be deleted, only by an OWNER
+                          (of it or above it) or a metastore admin. Off by
+                          default, as upstream (env
+                          UC_MANAGE_WITHOUT_OWNER_POWERS).
 ```
 
 ## Development
