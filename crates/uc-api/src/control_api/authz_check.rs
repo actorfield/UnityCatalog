@@ -384,6 +384,18 @@ async fn securables(state: &AppState) -> Result<Vec<Securable>, UcError> {
             actions: vec![action("GET", Need::Open, Check::Location(l.id))],
         });
     }
+    // With MANAGE kept from deleting (`manage_without_owner_powers`), a delete
+    // takes OWNER: as the handlers ask it, so the check doesn't report a loss
+    // of what the cascade model no longer allows either.
+    if state.manage_without_owner_powers {
+        for a in out
+            .iter_mut()
+            .flat_map(|s| s.actions.iter_mut())
+            .filter(|a| a.name == "DELETE")
+        {
+            a.own = Need::Any(&[Privilege::Owner]);
+        }
+    }
     Ok(out)
 }
 

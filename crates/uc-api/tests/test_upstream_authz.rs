@@ -61,7 +61,15 @@ fn vended(r: &(StatusCode, Value)) -> bool {
 /// it, schema `c.s`, and in it the admin's managed table `t`, managed volume
 /// `v`, function `f` and model `m` (one version); with the grants above.
 async fn setup(model: AuthzModel) -> RbacApp {
-    let rbac = RbacApp::with_model(model).await;
+    setup_with(model, false).await
+}
+
+/// [`setup`], with `manage_without_owner_powers` as given.
+async fn setup_with(model: AuthzModel, manage_without_owner: bool) -> RbacApp {
+    let rbac = RbacApp::configured(model, |s| {
+        s.with_manage_without_owner_powers(manage_without_owner)
+    })
+    .await;
     let admin = |method: &'static str, path: &str, body: Value| {
         let rbac = &rbac;
         let path = format!("{UC}/{path}");
@@ -585,6 +593,31 @@ async fn the_check_lists_who_would_lose_access_and_to_what() {
         rbac.grant_usage(USER, "c", "s").await;
         let report = check(&rbac).await;
         assert!(in_catalog(&report, USER).is_empty(), "{report}");
+    }
+}
+
+/// A MANAGE holder's delete is a loss only while MANAGE can still delete: with
+/// `manage_without_owner_powers` the cascade model no longer allows it, so the
+/// check has nothing to report.
+#[tokio::test]
+async fn the_check_does_not_report_a_delete_manage_no_longer_allows() {
+    let delete = "TABLE c.s.t DELETE".to_string();
+    for model in MODELS {
+        // MANAGE on the table, without usage on its catalog and schema.
+        let manager = |on| async move {
+            let rbac = setup_with(model, on).await;
+            grant(&rbac, USER, "tables", "c.s.t", Privilege::Manage).await;
+            check(&rbac).await
+        };
+        let off = manager(false).await;
+        assert!(losses(&off, USER).contains(&delete), "{model:?}: {off}");
+        let on = manager(true).await;
+        assert!(!losses(&on, USER).contains(&delete), "{model:?}: {on}");
+        // OWNER's delete is still checked.
+        assert!(
+            losses(&on, SCHEMA_OWNER).contains(&delete),
+            "{model:?}: {on}"
+        );
     }
 }
 
