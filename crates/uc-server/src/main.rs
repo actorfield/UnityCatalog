@@ -112,6 +112,13 @@ struct Args {
     #[arg(long, env = "UC_AUDIT_LOG", default_value_t = false)]
     audit_log: bool,
 
+    /// Keep maintaining apart from deciding: MANAGE on a securable still
+    /// changes it, but its grants can be changed, and it can be deleted, only
+    /// by an OWNER (of it or something above it) or a metastore admin. Off by
+    /// default: as upstream Unity Catalog, MANAGE does both.
+    #[arg(long, env = "UC_MANAGE_WITHOUT_OWNER_POWERS", default_value_t = false)]
+    manage_without_owner_powers: bool,
+
     #[arg(long, default_value = "info")]
     log_level: String,
 
@@ -390,7 +397,8 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_limits(args.limits.into())
     .with_function_runtimes(args.function_runtimes)
-    .with_authz_model(args.authz_model);
+    .with_authz_model(args.authz_model)
+    .with_manage_without_owner_powers(args.manage_without_owner_powers);
     let state = if args.audit_log {
         state.with_audit(Arc::new(uc_api::audit::StdoutSink))
     } else {

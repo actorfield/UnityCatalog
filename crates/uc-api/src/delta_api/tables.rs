@@ -1,5 +1,6 @@
 use super::{columns, contract};
 use crate::catalog_api::delta_commits::{self, Accepted, Log};
+use crate::catalog_api::helpers::require_owner_for;
 use crate::catalog_api::locations::{authorize_location, claim, LocationUse};
 use crate::catalog_api::staging_tables::staging_location;
 use crate::catalog_api::tables::claim_staging;
@@ -680,6 +681,7 @@ pub async fn delete_table(
             &[Privilege::Owner, Privilege::Manage],
         )
         .await?;
+        require_owner_for(&state, user.id, row.id, "delete it").await?;
         upstream::require(
             &state,
             user.id,

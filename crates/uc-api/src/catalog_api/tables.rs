@@ -1,3 +1,4 @@
+use crate::catalog_api::helpers::require_owner_for;
 use crate::catalog_api::locations::{authorize_location, claim, LocationUse};
 use crate::catalog_api::upstream::{self, Check, Place};
 use crate::{catalog_api::helpers::*, state::AppState};
@@ -245,6 +246,7 @@ pub async fn delete(
             &[Privilege::Owner, Privilege::Manage],
         )
         .await?;
+        require_owner_for(&state, user.id, row.id, "delete it").await?;
         let place = Place::object(&schema, row.id);
         upstream::require(&state, user.id, Check::Manage(place)).await?;
     }

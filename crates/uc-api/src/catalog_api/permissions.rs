@@ -296,6 +296,11 @@ pub async fn update(
             .authorize(caller.id, state.metastore_id, Privilege::Owner)
             .await?;
         if !is_owner && !is_metastore_admin {
+            if state.manage_without_owner_powers {
+                return Err(UcError::permission_denied(
+                    "OWNER privilege required to change grants",
+                ));
+            }
             // MANAGE also lets a caller change grants, as upstream, but not
             // ownership: granting or revoking OWNER would let a manager make
             // themselves owner, or take the object from its owner.

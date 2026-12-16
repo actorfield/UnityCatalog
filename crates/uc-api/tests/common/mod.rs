@@ -287,6 +287,14 @@ impl RbacApp {
     }
 
     pub async fn with_model(model: AuthzModel) -> Self {
+        Self::configured(model, |s| s).await
+    }
+
+    /// [`Self::with_model`] with `configure` applied to the state.
+    pub async fn configured(
+        model: AuthzModel,
+        configure: impl FnOnce(AppState) -> AppState,
+    ) -> Self {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
         let pool = AnyPool::open(Arc::new(MemoryLog::new()))
             .await
@@ -329,7 +337,7 @@ impl RbacApp {
         )
         .with_authz_model(model);
         let audit = Arc::new(uc_api::audit::MemorySink::default());
-        let state = state.with_audit(audit.clone());
+        let state = configure(state.with_audit(audit.clone()));
         let vendor = state.credential_vendor.clone();
         // Exactly what the server serves.
         let app = uc_api::api_router(state);

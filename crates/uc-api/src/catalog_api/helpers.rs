@@ -110,6 +110,30 @@ pub async fn require_any(
     Ok(())
 }
 
+/// Under `manage_without_owner_powers`, refuse `what` to anyone who is neither
+/// OWNER of `resource` or something above it, nor a metastore admin. Asked
+/// after the handler's own check, so it only ever takes away
+/// (actorfield/UnityCatalog#49).
+pub async fn require_owner_for(
+    state: &AppState,
+    principal: Uuid,
+    resource: Uuid,
+    what: &str,
+) -> Result<(), UcError> {
+    if !state.manage_without_owner_powers
+        || state.authorizer.owns(principal, resource).await?
+        || state
+            .authorizer
+            .authorize(principal, state.metastore_id, Privilege::Owner)
+            .await?
+    {
+        return Ok(());
+    }
+    Err(UcError::permission_denied(format!(
+        "OWNER privilege required to {what}"
+    )))
+}
+
 /// The check `get` and `list` share for a table, volume or function: the
 /// object's read privilege (`SELECT` / `READ_VOLUME` / `EXECUTE`), or `MANAGE`,
 /// held directly or inherited from the schema or catalog. OWNER implies both.

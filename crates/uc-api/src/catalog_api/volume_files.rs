@@ -5,6 +5,7 @@
 //! linked under its volume, so an owner of the volume, schema or catalog
 //! covers it.
 
+use crate::catalog_api::helpers::require_owner_for;
 use crate::catalog_api::locations::validate_location;
 use crate::catalog_api::upstream::{self, Check, Place, VOLUME_WRITERS};
 use crate::{catalog_api::helpers::*, state::AppState};
@@ -242,6 +243,7 @@ pub async fn delete(
             &[Privilege::Owner, Privilege::Manage],
         )
         .await?;
+        require_owner_for(&state, user.id, file.id, "delete it").await?;
         upstream::require(&state, user.id, Check::Usage(place)).await?;
     }
     volume_file::delete(&state.pool, file.id).await?;
