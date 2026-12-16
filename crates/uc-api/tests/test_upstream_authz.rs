@@ -621,6 +621,36 @@ async fn the_check_does_not_report_a_delete_manage_no_longer_allows() {
     }
 }
 
+/// A function's editor holds MANAGE, not OWNER: the check must not list its
+/// writes as lost (the upstream model takes MANAGE for them), while a holder
+/// of the read privilege alone still lacks them.
+#[tokio::test]
+async fn the_check_does_not_report_a_function_edit_manage_still_allows() {
+    let writes = "FUNCTION c.s.f WRITE_DATA".to_string();
+    for model in MODELS {
+        let rbac = setup(model).await;
+        grant(&rbac, USER, "functions", "c.s.f", Privilege::Manage).await;
+        grant(&rbac, "reader", "functions", "c.s.f", Privilege::Execute).await;
+        for who in [USER, "reader"] {
+            rbac.grant_usage(who, "c", "s").await;
+        }
+        let report = check(&rbac).await;
+        assert!(
+            !losses(&report, USER).contains(&writes),
+            "{model:?}: {report}"
+        );
+        assert!(
+            !losses(&report, "reader").contains(&writes),
+            "reader never wrote: {report}"
+        );
+        // An OWNER of the schema holds no MANAGE on the function itself.
+        assert!(
+            losses(&report, SCHEMA_OWNER).contains(&writes),
+            "{model:?}: {report}"
+        );
+    }
+}
+
 async fn grant_on_root(rbac: &RbacApp, sub: &str, p: Privilege) {
     let root = uc_db::repos::external_location::get_by_name(&rbac.pool, "root")
         .await

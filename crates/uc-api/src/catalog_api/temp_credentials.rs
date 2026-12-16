@@ -186,7 +186,7 @@ pub async fn function_credentials(
         Op::ReadWrite => (
             CredentialOperation::ReadWrite,
             &[Privilege::Owner, Privilege::Manage],
-            upstream::MODEL_WRITERS,
+            upstream::FUNCTION_WRITERS,
         ),
         _ => {
             return Err(UcError::invalid_argument(

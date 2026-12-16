@@ -280,7 +280,7 @@ pub async fn authorize_path(
             ),
             ("function", true) => (
                 Need::Any(&[Privilege::Owner, Privilege::Manage]),
-                upstream::MODEL_WRITERS,
+                upstream::FUNCTION_WRITERS,
             ),
             // A staging table's credentials come from its own endpoint, for
             // its creator only.

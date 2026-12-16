@@ -33,6 +33,12 @@ pub const VOLUME_WRITERS: &[Privilege] = &[Privilege::ReadVolume, Privilege::Wri
 pub const MODEL_READERS: &[Privilege] = &[Privilege::Execute];
 /// Upstream's CREATE_MODEL_VERSION doesn't exist here yet: the model's owner.
 pub const MODEL_WRITERS: &[Privilege] = &[Privilege::Owner];
+/// Writing a function's content. Upstream has no function credentials, so
+/// nothing of upstream's rules is at stake: MANAGE is what edits a function
+/// here, as under the cascade model (OWNER implies it). Asking for OWNER, as a
+/// model's, would give anyone who edits a function the power to delete it and
+/// change who holds what on it, which is what MANAGE is kept apart from.
+pub const FUNCTION_WRITERS: &[Privilege] = &[Privilege::Manage];
 
 /// Where a securable sits below the metastore.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
