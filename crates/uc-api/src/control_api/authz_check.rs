@@ -191,7 +191,7 @@ const FUNCTION: ObjectRules = ObjectRules {
     read_data: Need::Any(&[Privilege::Execute, Privilege::Manage]),
     read_data_upstream: upstream::MODEL_READERS,
     write_data: Need::Any(&[Privilege::Owner, Privilege::Manage]),
-    write_data_upstream: upstream::MODEL_WRITERS,
+    write_data_upstream: upstream::FUNCTION_WRITERS,
     rename: None,
 };
 

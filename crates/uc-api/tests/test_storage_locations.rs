@@ -765,10 +765,12 @@ async fn function_with_reader_and_editor(rbac: &RbacApp) -> String {
 }
 
 /// The editor's (MANAGE) access to a function's data. The upstream model
-/// follows upstream's credentials, which MANAGE alone never gets.
+/// reads as upstream's credentials do, with EXECUTE, which the editor lacks;
+/// but writes with MANAGE, which upstream has no function credentials to
+/// say anything about.
 fn editor_access(rbac: &RbacApp) -> (bool, bool) {
     if rbac.upstream() {
-        (false, false)
+        (false, true)
     } else {
         (true, true)
     }
