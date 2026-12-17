@@ -155,6 +155,12 @@ pub async fn audit_middleware(State(state): State<AppState>, req: Request, next:
     core.insert("result".into(), json!(result));
     core.insert("status".into(), json!(status));
     core.insert("request_id".into(), json!(request_id));
+    // A grant change that changed nothing is no event: catch-up passes that
+    // re-grant what is already held would otherwise write a line per call.
+    // Only a success is dropped; a refusal or an error is always a record.
+    if action == "grants.update" && result == "ok" && notes.get("changed") == Some(&json!(false)) {
+        return response;
+    }
     let event = merge(notes, core);
     sink.record(Value::Object(event));
     response
