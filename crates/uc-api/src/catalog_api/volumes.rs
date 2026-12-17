@@ -4,7 +4,6 @@ use crate::catalog_api::upstream::{self, Check, Place, UpdateRequest};
 use crate::{catalog_api::helpers::*, state::AppState};
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
     Extension, Json,
 };
 use std::sync::Arc;
@@ -243,7 +242,7 @@ pub async fn delete(
     State(state): State<AppState>,
     Extension(claims): Extension<Arc<UcClaims>>,
     Path(full_name): Path<String>,
-) -> Result<StatusCode, UcError> {
+) -> Result<Deleted, UcError> {
     let (cat, sch, vol) = split3(&full_name)?;
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let existing = volume::get_by_schema_and_name(&state.pool, schema.id, vol).await?;
@@ -267,7 +266,7 @@ pub async fn delete(
         remove_authorizations(&state, f).await?;
     }
     remove_authorizations(&state, existing.id).await?;
-    Ok(StatusCode::OK)
+    Ok(Deleted)
 }
 
 fn normalize_loc(url: Option<String>) -> Option<String> {

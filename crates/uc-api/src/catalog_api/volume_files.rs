@@ -11,7 +11,6 @@ use crate::catalog_api::upstream::{self, Check, Place, VOLUME_WRITERS};
 use crate::{catalog_api::helpers::*, state::AppState};
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
     Extension, Json,
 };
 use std::sync::Arc;
@@ -231,7 +230,7 @@ pub async fn delete(
     State(state): State<AppState>,
     Extension(claims): Extension<Arc<UcClaims>>,
     Path((volume_name, path)): Path<(String, String)>,
-) -> Result<StatusCode, UcError> {
+) -> Result<Deleted, UcError> {
     let (_, place) = volume_by_name(&state, &volume_name).await?;
     let file = existing(&state, &claims, place, key(&path)).await?;
     if state.auth_enabled {
@@ -248,7 +247,7 @@ pub async fn delete(
     }
     volume_file::delete(&state.pool, file.id).await?;
     remove_authorizations(&state, file.id).await?;
-    Ok(StatusCode::OK)
+    Ok(Deleted)
 }
 
 /// For `PATCH`/`GET /permissions/FILE/<volume full name>/<path>`.

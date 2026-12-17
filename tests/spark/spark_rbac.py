@@ -255,11 +255,12 @@ def managed_delta_rest():
         lambda: spark.sql(f"INSERT INTO {DELTA_MANAGED} VALUES (9, 'x')"),
     )
 
-    # Not DROP TABLE: the connector drops through the catalog API, whose
-    # empty 200 it fails to parse (tracked separately).
-    must(WRITER, "DELETE", f"/tables/{DELTA_MANAGED}")
+    # DROP TABLE goes through the catalog API's delete, whose reply the
+    # connector reads as JSON: an empty body failed it (#47).
+    spark = session(WRITER, delta_rest=True)
+    spark.sql(f"DROP TABLE {DELTA_MANAGED}")
     assert rest(WRITER, "GET", f"/tables/{DELTA_MANAGED}")[0] == 404
-    print("ok   delta rest: deleted the table")
+    print("ok   delta rest: DROP TABLE removed the table")
 
 
 def main():

@@ -121,6 +121,26 @@ async fn table_delete() {
     assert_eq!(s404, StatusCode::NOT_FOUND);
 }
 
+/// #47: Spark's `DROP TABLE` read the delete's reply as JSON and failed on an
+/// empty body. The API declares `application/json` for a delete, so each
+/// answers an empty object.
+#[tokio::test]
+async fn a_delete_answers_an_empty_json_object() {
+    let (app, _) = build_test_app().await;
+    setup(&app).await;
+    post(&app, &format!("{UC}/tables"), make_table("drop_t")).await;
+    for uri in [
+        format!("{UC}/tables/tbl_cat.tbl_sch.drop_t"),
+        format!("{UC}/schemas/tbl_cat.tbl_sch"),
+        format!("{UC}/catalogs/tbl_cat"),
+    ] {
+        let (status, kind, body) = delete_reply(&app, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert_eq!(kind, "application/json", "{uri}");
+        assert_eq!(body, "{}", "{uri}");
+    }
+}
+
 #[tokio::test]
 async fn table_storage_location_normalized_to_file_uri() {
     let (app, _) = build_test_app().await;

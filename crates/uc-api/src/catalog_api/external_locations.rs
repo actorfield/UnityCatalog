@@ -8,7 +8,6 @@ use crate::{
 };
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
     Extension, Json,
 };
 use std::sync::Arc;
@@ -203,14 +202,14 @@ pub async fn delete(
     State(state): State<AppState>,
     Extension(claims): Extension<Arc<UcClaims>>,
     Path(name): Path<String>,
-) -> Result<StatusCode, UcError> {
+) -> Result<Deleted, UcError> {
     if state.auth_enabled {
         let existing = external_location::get_by_name(&state.pool, &name).await?;
         let user = get_user(&state, &claims).await?;
         require(&state, user.id, existing.id, Privilege::Owner).await?;
     }
     external_location::delete(&state.pool, &name).await?;
-    Ok(StatusCode::OK)
+    Ok(Deleted)
 }
 
 fn to_ext_loc_info(r: ExternalLocationRow, cred_name: &str) -> ExternalLocationInfo {

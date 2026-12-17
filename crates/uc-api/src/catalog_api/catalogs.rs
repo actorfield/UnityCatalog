@@ -1,6 +1,5 @@
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
     Extension, Json,
 };
 use std::sync::Arc;
@@ -16,7 +15,7 @@ use crate::catalog_api::upstream::{self, Check, Place, UpdateRequest};
 use crate::{
     catalog_api::helpers::{
         auth_principal, check_owner_transfer, get_user, name_principals, named,
-        remove_authorizations, validate_sql_name, TransferTo,
+        remove_authorizations, validate_sql_name, Deleted, TransferTo,
     },
     state::AppState,
 };
@@ -245,7 +244,7 @@ pub async fn delete(
     Extension(claims): Extension<Arc<UcClaims>>,
     Path(name): Path<String>,
     Query(params): Query<DeleteParams>,
-) -> Result<StatusCode, UcError> {
+) -> Result<Deleted, UcError> {
     let existing = catalog::get_by_name(&state.pool, &name).await?;
 
     // The catalog's owner or a metastore admin: within upstream's delete
@@ -291,7 +290,7 @@ pub async fn delete(
     // Its grants and its link under the metastore.
     remove_authorizations(&state, existing.id).await?;
 
-    Ok(StatusCode::OK)
+    Ok(Deleted)
 }
 
 /// Delete all children of a schema (tables, volumes, functions, models)
