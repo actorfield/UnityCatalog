@@ -3,7 +3,6 @@ use crate::catalog_api::upstream::{self, Check, Place, UpdateRequest};
 use crate::{catalog_api::helpers::*, state::AppState};
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
     Extension, Json,
 };
 use std::sync::Arc;
@@ -239,7 +238,7 @@ pub async fn delete_model(
     State(state): State<AppState>,
     Extension(claims): Extension<Arc<UcClaims>>,
     Path(full_name): Path<String>,
-) -> Result<StatusCode, UcError> {
+) -> Result<Deleted, UcError> {
     let (cat, sch, mdl) = split3(&full_name)?;
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let existing = model::get_model_by_schema_and_name(&state.pool, schema.id, mdl).await?;
@@ -259,7 +258,7 @@ pub async fn delete_model(
     property::delete_for_entity(&state.pool, existing.id, "registered_model").await?;
     model::delete_model(&state.pool, existing.id).await?;
     remove_authorizations(&state, existing.id).await?;
-    Ok(StatusCode::OK)
+    Ok(Deleted)
 }
 
 pub async fn create_version(
@@ -389,7 +388,7 @@ pub async fn delete_version(
     State(state): State<AppState>,
     Extension(claims): Extension<Arc<UcClaims>>,
     Path((full_name, version)): Path<(String, String)>,
-) -> Result<StatusCode, UcError> {
+) -> Result<Deleted, UcError> {
     let (cat, sch, mdl) = split3(&full_name)?;
     let schema = schema::get_by_full_name(&state.pool, cat, sch).await?;
     let model = model::get_model_by_schema_and_name(&state.pool, schema.id, mdl).await?;
@@ -399,7 +398,7 @@ pub async fn delete_version(
     let manage = Check::Manage(Place::object(&schema, model.id));
     require_caller(&state, &claims, &[Privilege::Owner], manage).await?;
     model::delete_version(&state.pool, model.id, ver).await?;
-    Ok(StatusCode::OK)
+    Ok(Deleted)
 }
 
 pub async fn finalize_version(

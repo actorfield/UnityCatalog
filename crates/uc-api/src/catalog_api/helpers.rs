@@ -6,6 +6,21 @@ use uc_errors::UcError;
 use uc_types::Privilege;
 use uuid::Uuid;
 
+/// What a successful delete answers: an empty JSON object. The API declares
+/// the reply `application/json` (schema `{}`), and clients generated from it
+/// read the body, so an empty one fails them: Spark's `DROP TABLE` did (#47).
+pub struct Deleted;
+
+impl axum::response::IntoResponse for Deleted {
+    fn into_response(self) -> axum::response::Response {
+        (
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            "{}",
+        )
+            .into_response()
+    }
+}
+
 pub fn split2(s: &str) -> Result<(&str, &str), UcError> {
     let mut it = s.splitn(2, '.');
     let a = it

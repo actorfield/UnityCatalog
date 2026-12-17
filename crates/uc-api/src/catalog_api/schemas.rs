@@ -4,7 +4,6 @@ use crate::catalog_api::upstream::{self, Check, Place, UpdateRequest};
 use crate::state::AppState;
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
     Extension, Json,
 };
 use std::sync::Arc;
@@ -212,7 +211,7 @@ pub async fn delete(
     Extension(claims): Extension<Arc<UcClaims>>,
     Path(full_name): Path<String>,
     Query(params): Query<DeleteParams>,
-) -> Result<StatusCode, UcError> {
+) -> Result<Deleted, UcError> {
     let (cat, sch) = split2(&full_name)?;
     let existing = schema::get_by_full_name(&state.pool, cat, sch).await?;
     if state.auth_enabled {
@@ -249,7 +248,7 @@ pub async fn delete(
     schema::delete(&state.pool, existing.id).await?;
     // Its grants and its link under the catalog.
     remove_authorizations(&state, existing.id).await?;
-    Ok(StatusCode::OK)
+    Ok(Deleted)
 }
 
 fn to_schema_info(

@@ -1,7 +1,6 @@
 use crate::{catalog_api::helpers::*, state::AppState};
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
     Extension, Json,
 };
 use std::sync::Arc;
@@ -164,14 +163,14 @@ pub async fn delete(
     State(state): State<AppState>,
     Extension(claims): Extension<Arc<UcClaims>>,
     Path(name): Path<String>,
-) -> Result<StatusCode, UcError> {
+) -> Result<Deleted, UcError> {
     if state.auth_enabled {
         let existing = credential::get_by_name(&state.pool, &name).await?;
         let user = get_user(&state, &claims).await?;
         require(&state, user.id, existing.id, Privilege::Owner).await?;
     }
     credential::delete(&state.pool, &name).await?;
-    Ok(StatusCode::OK)
+    Ok(Deleted)
 }
 
 fn to_cred_info(r: CredentialRow) -> CredentialInfo {

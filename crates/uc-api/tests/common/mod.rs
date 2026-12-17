@@ -142,6 +142,26 @@ pub async fn delete(app: &Router, uri: &str) -> StatusCode {
     delete_with_query(app, uri, "").await
 }
 
+/// A delete's whole reply: status, content type and body, for clients that
+/// read the body (#47).
+pub async fn delete_reply(app: &Router, uri: &str) -> (StatusCode, String, String) {
+    let req = Request::builder()
+        .method("DELETE")
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let kind = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    (status, kind, String::from_utf8_lossy(&bytes).into_owned())
+}
+
 pub async fn delete_with_query(app: &Router, uri: &str, query: &str) -> StatusCode {
     let full = if query.is_empty() {
         uri.to_string()
