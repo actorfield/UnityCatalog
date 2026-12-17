@@ -255,3 +255,57 @@ async fn the_delta_credentials_routes_name_their_object_and_path() {
     assert_eq!(e[0]["path"], "file:///data/y.txt");
     assert_eq!(e[0]["privileges"], "READ");
 }
+
+#[tokio::test]
+async fn a_grant_that_changes_nothing_leaves_no_record() {
+    let rbac = setup().await;
+    let url = format!("{UC}/permissions/EXTERNAL_LOCATION/root");
+    let grant = |add: Value, remove: Value| json!({"changes": [{"principal": GRANTEE, "add": add, "remove": remove}]});
+
+    // The first grant is a change: one record.
+    let (s, b) = rbac
+        .call(
+            ADMIN,
+            "PATCH",
+            &url,
+            Some(grant(json!(["READ_FILES"]), json!([]))),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(events(&rbac, "grants.update").len(), 1);
+
+    // The same grant again, and taking away what is not held, change nothing:
+    // still one record, and both calls succeeded.
+    for body in [
+        grant(json!(["READ_FILES"]), json!([])),
+        grant(json!([]), json!(["WRITE_FILES"])),
+    ] {
+        let (s, b) = rbac.call(ADMIN, "PATCH", &url, Some(body)).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+    }
+    assert_eq!(events(&rbac, "grants.update").len(), 1);
+
+    // One new privilege among held ones is a change; so is a real revoke.
+    let (s, b) = rbac
+        .call(
+            ADMIN,
+            "PATCH",
+            &url,
+            Some(grant(json!(["READ_FILES", "WRITE_FILES"]), json!([]))),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(events(&rbac, "grants.update").len(), 2);
+    let (s, b) = rbac
+        .call(
+            ADMIN,
+            "PATCH",
+            &url,
+            Some(grant(json!([]), json!(["WRITE_FILES"]))),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let e = events(&rbac, "grants.update");
+    assert_eq!(e.len(), 3, "{e:?}");
+    assert_eq!(e[2]["changed"], true);
+}

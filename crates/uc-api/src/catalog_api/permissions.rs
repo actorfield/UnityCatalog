@@ -350,6 +350,11 @@ pub async fn update(
         let grantee = resolve_grantee(&state, &change.principal).await?;
         plan.push((change, grantee, add, remove));
     }
+    // Whether any grant was added that was not held, or any held one taken
+    // away: the audit record is left out when none was (see the audit
+    // middleware), so a pass that re-grants what is already there leaves no
+    // line for each call.
+    let mut changed = false;
     for (change, grantee, add, remove) in plan {
         let principal = match grantee {
             Grantee::Existing(p) => p.id(),
@@ -359,6 +364,11 @@ pub async fn update(
                     .id
             }
         };
+        let held = state
+            .authorizer
+            .list_privileges(principal, resource_id)
+            .await?;
+        changed |= add.iter().any(|p| !held.contains(p)) || remove.iter().any(|p| held.contains(p));
         for p in add {
             state.authorizer.grant(principal, resource_id, p).await?;
         }
@@ -366,6 +376,7 @@ pub async fn update(
             state.authorizer.revoke(principal, resource_id, p).await?;
         }
     }
+    crate::audit::note("changed", changed);
 
     // Return the updated state
     let grants = state
