@@ -182,12 +182,16 @@ RBAC uses [Casbin](https://casbin.org/) with a hierarchical model: Metastore →
   - Create needs usage and the create privilege on the parent (`CREATE_TABLE`
     and `USE_SCHEMA` on the schema, and `USE_CATALOG`).
   - Credentials and other data access (table, volume, path, model version and
-    function credentials, Delta commits, file objects) need usage above the
-    object and a privilege on the object itself: reading a table needs `SELECT`
-    on it, writing needs `SELECT` and `MODIFY`, or OWNER of the table. Owning
-    its schema or catalog is not enough. A function's content is the one
-    exception: upstream has no function credentials, so reading needs
-    `EXECUTE` and writing `MANAGE` (or OWNER), on the function itself.
+    function credentials, Delta commits, file objects) need usage on the
+    object's catalog and schema (`USE_CATALOG` and `USE_SCHEMA`, each held
+    there or above) and a privilege on the object: reading a table needs
+    `SELECT`, writing needs `SELECT` and `MODIFY`, or OWNER of the table. Like
+    any privilege but OWNER, these count where they are held on the object or
+    above it, on its schema or catalog, so `SELECT` on a schema reads its
+    tables. OWNER counts only on the object itself: owning its schema or
+    catalog is not enough. A function's content is the one exception: upstream
+    has no function credentials, so reading needs `EXECUTE` and writing
+    `MANAGE`, held in the same way.
 
 Before switching a deployment to `upstream`, grant every principal that works
 inside a catalog `USE_CATALOG` on it and `USE_SCHEMA` on its schemas. Replace

@@ -166,8 +166,8 @@ pub async fn volume_credentials(
 ///
 /// Upstream has no function credentials. Under the upstream model they follow
 /// its model version credentials, the nearest: EXECUTE on the function to
-/// read, its OWNER to write, each with usage; MANAGE alone is not enough, as
-/// it never is for upstream's credentials.
+/// read, MANAGE to write, each with usage and held on the function or above
+/// it (OWNER only on the function itself).
 pub async fn function_credentials(
     State(state): State<AppState>,
     Extension(claims): Extension<Arc<UcClaims>>,
