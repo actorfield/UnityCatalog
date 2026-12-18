@@ -190,7 +190,10 @@ impl Check<'_> {
                 "to rename: {} and USE_CATALOG/USE_SCHEMA on its parent (or, for a schema, OWNER of it with USE_CATALOG)",
                 names(ps, " or ")
             ),
-            Self::Data(_, ps) => format!("{} on the object itself, {ABOVE},", names(ps, " and ")),
+            Self::Data(_, ps) => format!(
+                "{} on the object or above it (OWNER only on the object itself), {ABOVE},",
+                names(ps, " and ")
+            ),
             Self::Usage(_) => "USE_CATALOG/USE_SCHEMA on its catalog and schema".into(),
             Self::Location(_) => format!("one of {}", names(LOCATION_VIEWERS, ", ")),
         }

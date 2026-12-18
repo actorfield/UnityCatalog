@@ -485,6 +485,47 @@ async fn credentials_need_usage_and_a_write_needs_select_with_modify() {
     }
 }
 
+async fn function_creds(rbac: &RbacApp, sub: &str, op: &str) -> (StatusCode, Value) {
+    let id = id_of(rbac, "functions", "c.s.f").await;
+    rbac.call(
+        sub,
+        "POST",
+        &format!("{UC}/temporary-function-credentials"),
+        Some(json!({"function_id": id, "operation": op})),
+    )
+    .await
+}
+
+/// A function's write follows MANAGE held on the function or above it, with
+/// usage on its catalog and schema; OWNER above it never counts.
+#[tokio::test]
+async fn manage_on_the_schema_writes_a_function_and_owner_of_it_does_not() {
+    for model in MODELS {
+        let rbac = setup(model).await;
+        grant(&rbac, "manager", "schemas", "c.s", Privilege::Manage).await;
+        // No usage yet: upstream refuses, the cascade model does not ask.
+        let r = function_creds(&rbac, "manager", "READ_WRITE").await;
+        assert_eq!(
+            vended(&r),
+            !rbac.upstream(),
+            "{model:?} MANAGE without usage"
+        );
+        rbac.grant_usage("manager", "c", "s").await;
+        let r = function_creds(&rbac, "manager", "READ_WRITE").await;
+        assert!(vended(&r), "{model:?} MANAGE on the schema with usage");
+
+        // OWNER of the schema, with usage: it covers the function under the
+        // cascade model and nothing on it under the upstream.
+        rbac.grant_usage(SCHEMA_OWNER, "c", "s").await;
+        let r = function_creds(&rbac, SCHEMA_OWNER, "READ_WRITE").await;
+        assert_eq!(
+            vended(&r),
+            !rbac.upstream(),
+            "{model:?} OWNER of the schema"
+        );
+    }
+}
+
 #[tokio::test]
 async fn path_credentials_follow_the_securable_credentials() {
     for model in MODELS {
