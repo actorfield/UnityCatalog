@@ -24,10 +24,15 @@ pub trait Authorizer: Send + Sync {
     /// Whether `principal`, or a group it is in, holds OWNER on `resource` or
     /// on one of its ancestors. The same under every [`AuthzModel`].
     async fn owns(&self, principal: Uuid, resource: Uuid) -> Result<bool, UcError>;
-    /// A copy in memory of every grant, membership and object link, matched
-    /// under `model`: to see what another model would answer. `None` when
-    /// there is no policy (authorization off).
-    async fn under_model(&self, model: AuthzModel) -> Result<Option<Arc<dyn Authorizer>>, UcError>;
+    /// A copy in memory of every membership and object link, and of the
+    /// grants that can apply to `principal`, matched under `model`: to see
+    /// what another model would answer for that principal, and only for it.
+    /// `None` when there is no policy (authorization off).
+    async fn under_model(
+        &self,
+        model: AuthzModel,
+        principal: Uuid,
+    ) -> Result<Option<Arc<dyn Authorizer>>, UcError>;
     async fn grant(
         &self,
         principal: Uuid,
@@ -243,41 +248,39 @@ impl Authorizer for UcAuthorizer {
 
     async fn owns(&self, principal: Uuid, resource: Uuid) -> Result<bool, UcError> {
         let enforcer = self.enforcer.read().await;
-        // The `g2` rows by reference: `get_named_grouping_policy` copies them
-        // all, and this runs for every denied check under the upstream model.
-        let links = enforcer
-            .get_model()
-            .get_model()
-            .get("g")
-            .and_then(|groupings| groupings.get("g2"))
-            .map(|g2| g2.get_policy());
-        // The object, then each ancestor through its `g2` row [child, parent].
-        // OWNER is asked of each one exactly, so the cascade model, which
-        // would answer on the first, and the upstream model agree.
-        let resource = resource.to_string();
-        let mut pending = vec![resource.as_str()];
-        let mut seen = std::collections::HashSet::new();
-        while let Some(object) = pending.pop() {
-            if !seen.insert(object) {
-                continue;
+        // Asked of the grants directly rather than through the matcher, so
+        // both models agree: an OWNER grant to the principal, or to a group
+        // it is in, on the object or one of its ancestors. Each link is a
+        // lookup in its role manager; this runs for every denied check
+        // under the upstream model.
+        let model = enforcer.get_model().get_model();
+        let grants = model.get("p").and_then(|p| p.get("p"));
+        let links = model.get("g");
+        let (Some(grants), Some(members), Some(objects)) = (
+            grants,
+            links.and_then(|g| g.get("g")),
+            links.and_then(|g| g.get("g2")),
+        ) else {
+            return Ok(false);
+        };
+        let (members, objects) = (members.rm.read(), objects.rm.read());
+        let (principal, resource) = (principal.to_string(), resource.to_string());
+        let owner = Privilege::Owner.as_casbin_str();
+        Ok(grants.get_policy().iter().any(|row| match row.as_slice() {
+            [sub, obj, act, ..] => {
+                act == owner
+                    && members.has_link(sub, &principal, None)
+                    && objects.has_link(&resource, obj, None)
             }
-            if enforce(&enforcer, principal, object, &Privilege::Owner)? {
-                return Ok(true);
-            }
-            pending.extend(
-                links
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|row| match row.as_slice() {
-                        [child, parent, ..] if child == object => Some(parent.as_str()),
-                        _ => None,
-                    }),
-            );
-        }
-        Ok(false)
+            _ => false,
+        }))
     }
 
-    async fn under_model(&self, model: AuthzModel) -> Result<Option<Arc<dyn Authorizer>>, UcError> {
+    async fn under_model(
+        &self,
+        model: AuthzModel,
+        principal: Uuid,
+    ) -> Result<Option<Arc<dyn Authorizer>>, UcError> {
         let copy = Self::new_in_memory(model).await?;
         {
             let source = self.enforcer.read().await;
@@ -285,10 +288,29 @@ impl Authorizer for UcAuthorizer {
             let failed = |e: casbin::Error| {
                 UcError::new(ErrorCode::Internal, format!("Casbin copy failed: {e}"))
             };
-            target
-                .add_policies(source.get_policy())
-                .await
-                .map_err(failed)?;
+            // Only the grants whose subject covers the principal: no other
+            // row can match it, and each check scans every row it holds.
+            let principal = principal.to_string();
+            let grants = match source
+                .get_model()
+                .get_model()
+                .get("g")
+                .and_then(|g| g.get("g"))
+            {
+                Some(members) => {
+                    let members = members.rm.read();
+                    source
+                        .get_policy()
+                        .into_iter()
+                        .filter(|row| {
+                            row.first()
+                                .is_some_and(|sub| members.has_link(sub, &principal, None))
+                        })
+                        .collect()
+                }
+                None => Vec::new(),
+            };
+            target.add_policies(grants).await.map_err(failed)?;
             // `g3` is seeded by `new_in_memory`.
             for kind in ["g", "g2"] {
                 target
@@ -570,7 +592,11 @@ impl Authorizer for AllowingAuthorizer {
     async fn owns(&self, _p: Uuid, _r: Uuid) -> Result<bool, UcError> {
         Ok(true)
     }
-    async fn under_model(&self, _m: AuthzModel) -> Result<Option<Arc<dyn Authorizer>>, UcError> {
+    async fn under_model(
+        &self,
+        _m: AuthzModel,
+        _p: Uuid,
+    ) -> Result<Option<Arc<dyn Authorizer>>, UcError> {
         Ok(None)
     }
     async fn grant(&self, _p: Uuid, _r: Uuid, _priv: Privilege) -> Result<(), UcError> {
@@ -1191,7 +1217,7 @@ mod tests {
         assert!(auth.authorize(ann, table, Privilege::Select).await.unwrap());
 
         let upstream = auth
-            .under_model(AuthzModel::Upstream)
+            .under_model(AuthzModel::Upstream, ann)
             .await
             .unwrap()
             .unwrap();
@@ -1207,8 +1233,19 @@ mod tests {
         // A copy: changing it leaves the original alone.
         upstream.remove_member(group, ann).await.unwrap();
         assert!(auth.authorize(ann, table, Privilege::Select).await.unwrap());
+        // A copy for someone else holds none of the group's grants.
+        let other = auth
+            .under_model(AuthzModel::Upstream, Uuid::now_v7())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!other
+            .authorize(ann, schema, Privilege::Select)
+            .await
+            .unwrap());
+        assert!(!other.owns(ann, schema).await.unwrap());
         assert!(AllowingAuthorizer
-            .under_model(AuthzModel::Upstream)
+            .under_model(AuthzModel::Upstream, ann)
             .await
             .unwrap()
             .is_none());

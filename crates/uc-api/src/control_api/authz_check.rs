@@ -2,13 +2,14 @@
 //! switches to the upstream model (actorfield/UnityCatalog#21), which users
 //! would lose access, and to what.
 //!
-//! The live policy is copied into two authorizers, one per model, and every
-//! user is asked every action below on every catalog, schema, table, volume,
-//! function, registered model, file object and external location, as the
-//! handlers ask it: this server's own check, and under the upstream model
-//! upstream's expression as well. An action the cascade model allows and the
-//! upstream model denies is a loss. The work is users × securables, for an
-//! operator to run once, not a hot path.
+//! For each user, the live policy's links and that user's grants are copied
+//! into two authorizers, one per model, and the user is asked every action
+//! below on every catalog, schema, table, volume, function, registered model,
+//! file object and external location, as the handlers ask it: this server's
+//! own check, and under the upstream model upstream's expression as well. An
+//! action the cascade model allows and the upstream model denies is a loss.
+//! The work is users × securables, each check scanning only that user's
+//! grants; for an operator to run once, not a hot path.
 
 use crate::catalog_api::helpers::{holds_any, principal_name, require_metastore_admin};
 use crate::catalog_api::models::MODEL_CREATORS;
@@ -281,22 +282,24 @@ pub async fn upstream_check(
     Extension(claims): Extension<Arc<UcClaims>>,
 ) -> Result<Json<UpstreamCheck>, UcError> {
     require_metastore_admin(&state, &claims).await?;
-    let (Some(cascade), Some(upstream)) = (
-        under(&state, AuthzModel::Cascade).await?,
-        under(&state, AuthzModel::Upstream).await?,
-    ) else {
-        return Err(UcError::new(
-            ErrorCode::FailedPrecondition,
-            "authorization is off: there is no policy to check",
-        ));
-    };
     let securables = securables(&state).await?;
     let pool = &state.pool;
     let users = pages(|t| async move { user::list(pool, t.as_deref(), 1000).await }).await?;
     let mut principals = Vec::new();
     for u in users {
+        let (Some(cascade), Some(upstream)) = (
+            under(&state, AuthzModel::Cascade, u.id).await?,
+            under(&state, AuthzModel::Upstream, u.id).await?,
+        ) else {
+            return Err(UcError::new(
+                ErrorCode::FailedPrecondition,
+                "authorization is off: there is no policy to check",
+            ));
+        };
         let mut losses = Vec::new();
         for s in &securables {
+            // Nothing here waits on I/O: let other requests run.
+            tokio::task::yield_now().await;
             for a in &s.actions {
                 if allowed(&cascade, u.id, s.id, a).await?
                     && !allowed(&upstream, u.id, s.id, a).await?
@@ -320,11 +323,15 @@ pub async fn upstream_check(
     Ok(Json(UpstreamCheck { principals }))
 }
 
-/// `state` with a copy of its policy matched under `model`.
-async fn under(state: &AppState, model: AuthzModel) -> Result<Option<AppState>, UcError> {
+/// `state` with a copy of its policy for `user`, matched under `model`.
+async fn under(
+    state: &AppState,
+    model: AuthzModel,
+    user: Uuid,
+) -> Result<Option<AppState>, UcError> {
     Ok(state
         .authorizer
-        .under_model(model)
+        .under_model(model, user)
         .await?
         .map(|authorizer| AppState {
             authorizer,
