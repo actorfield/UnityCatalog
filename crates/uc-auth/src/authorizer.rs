@@ -1251,6 +1251,55 @@ mod tests {
             .is_none());
     }
 
+    #[tokio::test]
+    async fn under_model_for_a_user_answers_as_the_whole_policy() {
+        // ann is in inner, inner is in outer; outer owns the catalog.
+        let [ann, inner, outer, bob, catalog, schema, table] = [(); 7].map(|_| Uuid::now_v7());
+        let objects = [catalog, schema, table];
+        let build = |model| async move {
+            let auth = UcAuthorizer::new_in_memory(model).await.unwrap();
+            auth.add_hierarchy_child(catalog, schema).await.unwrap();
+            auth.add_hierarchy_child(schema, table).await.unwrap();
+            auth.add_member(outer, inner).await.unwrap();
+            auth.add_member(inner, ann).await.unwrap();
+            auth.grant(outer, catalog, Privilege::Owner).await.unwrap();
+            auth.grant(inner, schema, Privilege::Select).await.unwrap();
+            auth.grant(ann, table, Privilege::Modify).await.unwrap();
+            auth.grant(bob, schema, Privilege::Owner).await.unwrap();
+            auth
+        };
+        let upstream = build(AuthzModel::Upstream).await;
+        let copy = build(AuthzModel::Cascade)
+            .await
+            .under_model(AuthzModel::Upstream, ann)
+            .await
+            .unwrap()
+            .unwrap();
+        for object in objects {
+            assert_eq!(
+                copy.owns(ann, object).await.unwrap(),
+                upstream.owns(ann, object).await.unwrap()
+            );
+            for privilege in [
+                Privilege::Owner,
+                Privilege::Select,
+                Privilege::Modify,
+                Privilege::UseSchema,
+            ] {
+                assert_eq!(
+                    copy.authorize(ann, object, privilege.clone())
+                        .await
+                        .unwrap(),
+                    upstream
+                        .authorize(ann, object, privilege.clone())
+                        .await
+                        .unwrap(),
+                    "{object} {privilege:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn authz_model_parses_its_names_only() {
         assert_eq!("cascade".parse(), Ok(AuthzModel::Cascade));

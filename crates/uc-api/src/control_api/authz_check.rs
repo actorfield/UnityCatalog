@@ -282,6 +282,12 @@ pub async fn upstream_check(
     Extension(claims): Extension<Arc<UcClaims>>,
 ) -> Result<Json<UpstreamCheck>, UcError> {
     require_metastore_admin(&state, &claims).await?;
+    if under(&state, AuthzModel::Upstream, Uuid::nil())
+        .await?
+        .is_none()
+    {
+        return Err(authorization_off());
+    }
     let securables = securables(&state).await?;
     let pool = &state.pool;
     let users = pages(|t| async move { user::list(pool, t.as_deref(), 1000).await }).await?;
@@ -291,10 +297,7 @@ pub async fn upstream_check(
             under(&state, AuthzModel::Cascade, u.id).await?,
             under(&state, AuthzModel::Upstream, u.id).await?,
         ) else {
-            return Err(UcError::new(
-                ErrorCode::FailedPrecondition,
-                "authorization is off: there is no policy to check",
-            ));
+            return Err(authorization_off());
         };
         let mut losses = Vec::new();
         for s in &securables {
@@ -321,6 +324,13 @@ pub async fn upstream_check(
     }
     principals.sort_by(|a, b| a.principal.cmp(&b.principal));
     Ok(Json(UpstreamCheck { principals }))
+}
+
+fn authorization_off() -> UcError {
+    UcError::new(
+        ErrorCode::FailedPrecondition,
+        "authorization is off: there is no policy to check",
+    )
 }
 
 /// `state` with a copy of its policy for `user`, matched under `model`.
