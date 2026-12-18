@@ -897,3 +897,11 @@ async fn the_check_is_for_a_metastore_admin() {
     let (s, b) = rbac.call(CAT_OWNER, "GET", CHECK, None).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
 }
+
+#[tokio::test]
+async fn the_check_refuses_when_authorization_is_off_even_without_users() {
+    let (app, _) = build_test_app().await;
+    let (s, b) = common::get(&app, CHECK).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.to_string().contains("authorization is off"), "{b}");
+}
