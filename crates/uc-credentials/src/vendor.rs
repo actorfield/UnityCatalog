@@ -482,8 +482,12 @@ async fn presign_s3_url(
         "uc-vended",
     );
 
-    let mut s3_config_builder =
-        aws_sdk_s3::config::Builder::from(sdk_config).credentials_provider(creds);
+    // These credentials are static, so there is nothing to cache. The shared
+    // config's identity cache would keep entries for clients long gone, and
+    // not every SDK version caps how many.
+    let mut s3_config_builder = aws_sdk_s3::config::Builder::from(sdk_config)
+        .credentials_provider(creds)
+        .identity_cache(aws_sdk_s3::config::IdentityCache::no_cache());
     if let Some(ref endpoint_url) = endpoint {
         // A custom endpoint means we're talking to a non-AWS S3-compatible
         // store (MinIO, etc.), not real AWS S3. Those don't support
