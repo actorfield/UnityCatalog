@@ -9,6 +9,10 @@ use uc_types::UriScheme;
 // Credentials are reused until this many seconds before expiry.
 pub(crate) const CACHE_EXPIRY_BUFFER_SECS: u64 = 60;
 
+/// Entries the cache holds at most. Every location, operation and object
+/// version asked for is one, so callers decide how many there are.
+const MAX_CACHED: usize = 4096;
+
 #[derive(Clone)]
 struct CachedCredential {
     creds: TemporaryCredentials,
@@ -101,13 +105,11 @@ impl CloudCredentialVendor {
         let ttl = parse_expiry_ttl(&creds).unwrap_or(Duration::from_secs(55 * 60));
         {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.insert(
-                cache_key,
-                CachedCredential {
-                    creds: creds.clone(),
-                    expires_at: Instant::now() + ttl,
-                },
-            );
+            let entry = CachedCredential {
+                creds: creds.clone(),
+                expires_at: Instant::now() + ttl,
+            };
+            store(&mut cache, cache_key, entry, Instant::now());
         }
 
         Ok(creds)
@@ -135,6 +137,28 @@ impl CloudCredentialVendor {
             UriScheme::File | UriScheme::Null => Ok(TemporaryCredentials::default()),
         }
     }
+}
+
+/// Add an entry, dropping those that expired and, at [`MAX_CACHED`], the one
+/// closest to it. Both are a scan, which only a fresh vend pays: it has just
+/// waited for STS.
+fn store(
+    cache: &mut HashMap<String, CachedCredential>,
+    key: String,
+    entry: CachedCredential,
+    now: Instant,
+) {
+    cache.retain(|_, e| e.expires_at > now);
+    if cache.len() >= MAX_CACHED && !cache.contains_key(&key) {
+        let soonest = cache
+            .iter()
+            .min_by_key(|(_, e)| e.expires_at)
+            .map(|(k, _)| k.clone());
+        if let Some(k) = soonest {
+            cache.remove(&k);
+        }
+    }
+    cache.insert(key, entry);
 }
 
 fn make_cache_key(ctx: &CredentialContext) -> String {
@@ -189,25 +213,30 @@ fn parse_expiry_ttl(creds: &TemporaryCredentials) -> Option<Duration> {
 
 // ── AWS Credential Vendor ─────────────────────────────────────────────────────
 
-pub struct AwsCredentialVendor;
-
-impl Default for AwsCredentialVendor {
-    fn default() -> Self {
-        Self::new()
-    }
+/// The server's own AWS identity and its STS client, made on the first vend
+/// and kept: a client per vend loaded the configuration and opened a
+/// connection each time. The SDK renews the identity's credentials itself.
+#[derive(Default)]
+pub struct AwsCredentialVendor {
+    aws: tokio::sync::OnceCell<(aws_config::SdkConfig, aws_sdk_sts::Client)>,
 }
 
 impl AwsCredentialVendor {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 
     pub async fn vend(&self, ctx: &CredentialContext) -> Result<TemporaryCredentials, UcError> {
-        use aws_sdk_sts::Client;
         use uc_openapi::catalog::AwsCredentials;
 
-        let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-        let sts_client = Client::new(&config);
+        let (config, sts_client) = self
+            .aws
+            .get_or_init(|| async {
+                let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+                let sts = aws_sdk_sts::Client::new(&config);
+                (config, sts)
+            })
+            .await;
 
         let role_arn = ctx.role_arn.as_deref().ok_or_else(|| {
             UcError::new(
@@ -258,7 +287,7 @@ impl AwsCredentialVendor {
         // Presign a native S3 URL for the requested location using the
         // just-assumed temporary credentials — additive to aws_temp_credentials.
         let presigned_url = presign_s3_url(
-            &config,
+            config,
             &access_key_id,
             &secret_access_key,
             &session_token,
@@ -965,6 +994,40 @@ mod tests {
         };
         let ttl = parse_expiry_ttl(&creds);
         assert!(ttl.is_some());
+    }
+
+    // ── what the cache keeps ──────────────────────────────────────────────────
+
+    #[test]
+    fn storing_drops_expired_entries_and_stays_within_its_cap() {
+        let now = Instant::now();
+        let entry = |secs| CachedCredential {
+            creds: TemporaryCredentials::default(),
+            expires_at: now + Duration::from_secs(secs),
+        };
+        let mut cache = HashMap::new();
+        store(&mut cache, "short".into(), entry(10), now);
+        store(&mut cache, "long".into(), entry(100), now);
+        let later = now + Duration::from_secs(10);
+        store(&mut cache, "new".into(), entry(200), later);
+        assert!(
+            !cache.contains_key("short"),
+            "expired, and never asked for again"
+        );
+        assert!(cache.contains_key("long"));
+
+        for i in 0..MAX_CACHED {
+            store(&mut cache, format!("k{i}"), entry(300), later);
+        }
+        assert_eq!(cache.len(), MAX_CACHED);
+        assert!(
+            !cache.contains_key("long"),
+            "the closest to expiry goes first"
+        );
+        // Replacing an entry of a full cache costs no other.
+        store(&mut cache, "k5".into(), entry(400), later);
+        assert_eq!(cache.len(), MAX_CACHED);
+        assert!(cache.contains_key("k0") && cache.contains_key("k5"));
     }
 
     // ── cache hit path ────────────────────────────────────────────────────────
