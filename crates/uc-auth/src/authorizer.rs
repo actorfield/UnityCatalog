@@ -1,4 +1,5 @@
 use casbin::{CoreApi, Enforcer, MgmtApi};
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use uc_errors::{ErrorCode, UcError};
@@ -21,6 +22,18 @@ pub trait Authorizer: Send + Sync {
         resource: Uuid,
         privileges: &[Privilege],
     ) -> Result<bool, UcError>;
+    /// For each of `resources`: whether `principal`, or a group it is in,
+    /// holds a grant implying one of `privileges` on it or on an ancestor, an
+    /// OWNER's on an ancestor included, under either [`AuthzModel`]. What
+    /// [`Authorizer::authorize_any`] or [`Authorizer::owns`] answers one at a
+    /// time, but reading the grants once: for lists, where a check per item
+    /// scans every grant for each item the caller cannot see.
+    async fn holds_any_each(
+        &self,
+        principal: Uuid,
+        resources: &[Uuid],
+        privileges: &[Privilege],
+    ) -> Result<Vec<bool>, UcError>;
     /// Whether `principal`, or a group it is in, holds OWNER on `resource` or
     /// on one of its ancestors. The same under every [`AuthzModel`].
     async fn owns(&self, principal: Uuid, resource: Uuid) -> Result<bool, UcError>;
@@ -274,6 +287,61 @@ impl Authorizer for UcAuthorizer {
             }
             _ => false,
         }))
+    }
+
+    async fn holds_any_each(
+        &self,
+        principal: Uuid,
+        resources: &[Uuid],
+        privileges: &[Privilege],
+    ) -> Result<Vec<bool>, UcError> {
+        let enforcer = self.enforcer.read().await;
+        let model = enforcer.get_model().get_model();
+        let grants = model.get("p").and_then(|p| p.get("p"));
+        let links = model.get("g");
+        let (Some(grants), Some(members), Some(objects), Some(implies)) = (
+            grants,
+            links.and_then(|g| g.get("g")),
+            links.and_then(|g| g.get("g2")),
+            links.and_then(|g| g.get("g3")),
+        ) else {
+            return Ok(vec![false; resources.len()]);
+        };
+        let (members, objects, implies) = (members.rm.read(), objects.rm.read(), implies.rm.read());
+        let principal = principal.to_string();
+        // The objects the caller holds such a grant on.
+        let held: HashSet<&str> = grants
+            .get_policy()
+            .iter()
+            .filter_map(|row| match row.as_slice() {
+                [sub, obj, act, ..]
+                    if privileges
+                        .iter()
+                        .any(|p| implies.has_link(act, p.as_casbin_str(), None))
+                        && members.has_link(sub, &principal, None) =>
+                {
+                    Some(obj.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        Ok(resources
+            .iter()
+            .map(|resource| {
+                // Up from the object, as far as it or an ancestor is held.
+                let mut above = vec![resource.to_string()];
+                let mut seen = HashSet::new();
+                while let Some(object) = above.pop() {
+                    if held.contains(object.as_str()) {
+                        return true;
+                    }
+                    if seen.insert(object.clone()) {
+                        above.extend(objects.get_roles(&object, None));
+                    }
+                }
+                false
+            })
+            .collect())
     }
 
     async fn under_model(
@@ -589,6 +657,14 @@ impl Authorizer for AllowingAuthorizer {
     ) -> Result<bool, UcError> {
         Ok(true)
     }
+    async fn holds_any_each(
+        &self,
+        _p: Uuid,
+        resources: &[Uuid],
+        _privs: &[Privilege],
+    ) -> Result<Vec<bool>, UcError> {
+        Ok(vec![true; resources.len()])
+    }
     async fn owns(&self, _p: Uuid, _r: Uuid) -> Result<bool, UcError> {
         Ok(true)
     }
@@ -654,6 +730,63 @@ mod tests {
         clippy::indexing_slicing
     )]
     use super::*;
+
+    /// The batch check lists use says what the one-at-a-time checks say, for
+    /// every grant it could meet.
+    #[tokio::test]
+    async fn holds_any_each_agrees_with_one_at_a_time() {
+        let mut privileges = vec![
+            Privilege::Owner,
+            Privilege::AllPrivileges,
+            Privilege::Manage,
+        ];
+        privileges.extend(Privilege::specific().iter().cloned());
+        let asked = [
+            [Privilege::Select, Privilege::Manage],
+            [Privilege::UseSchema, Privilege::Manage],
+            [Privilege::Execute, Privilege::Manage],
+        ];
+        for model in [AuthzModel::Cascade, AuthzModel::Upstream] {
+            for granted in &privileges {
+                let auth = UcAuthorizer::new_in_memory(model).await.unwrap();
+                let [user, group, member, stranger] = std::array::from_fn(|_| Uuid::now_v7());
+                auth.add_member(group, member).await.unwrap();
+                // Two catalogs, each with a schema and a table.
+                let tree: [Uuid; 7] = std::array::from_fn(|_| Uuid::now_v7());
+                let [meta, cat, sch, table, cat2, sch2, table2] = tree;
+                for (parent, child) in [
+                    (meta, cat),
+                    (cat, sch),
+                    (sch, table),
+                    (meta, cat2),
+                    (cat2, sch2),
+                    (sch2, table2),
+                ] {
+                    auth.add_hierarchy_child(parent, child).await.unwrap();
+                }
+                // The grant on each level in turn, to a user and to a group.
+                for on in [meta, cat, sch, table] {
+                    for to in [user, group] {
+                        auth.grant(to, on, granted.clone()).await.unwrap();
+                    }
+                    for who in [user, group, member, stranger] {
+                        for any in &asked {
+                            let each = auth.holds_any_each(who, &tree, any).await.unwrap();
+                            for (resource, got) in tree.into_iter().zip(each) {
+                                let one = auth.authorize_any(who, resource, any).await.unwrap()
+                                    || (model == AuthzModel::Upstream
+                                        && auth.owns(who, resource).await.unwrap());
+                                assert_eq!(got, one, "{model:?} {granted:?} {any:?}");
+                            }
+                        }
+                    }
+                    for to in [user, group] {
+                        auth.revoke(to, on, granted.clone()).await.unwrap();
+                    }
+                }
+            }
+        }
+    }
 
     // ── AllowingAuthorizer ────────────────────────────────────────────────────
 

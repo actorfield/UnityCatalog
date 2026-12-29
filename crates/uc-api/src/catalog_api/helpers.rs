@@ -621,17 +621,18 @@ pub async fn filter_visible(
         Some(p) => p,
         None => return Ok(vec![]),
     };
+    // OWNER is implied by the privilege hierarchy, so the view privilege
+    // (e.g. SELECT / READ_VOLUME) or MANAGE is enough to make it visible.
+    // Asked for the whole page at once: one at a time, each item the caller
+    // cannot see costs a scan of every grant.
+    let ids: Vec<Uuid> = places.iter().map(|p| p.id()).collect();
+    let held = state
+        .authorizer
+        .holds_any_each(principal, &ids, &view_privileges(view_priv.clone()))
+        .await?;
     let mut visible = Vec::new();
-    for place in places {
-        // OWNER is implied by the privilege hierarchy, so the view privilege
-        // (e.g. SELECT / READ_VOLUME) or MANAGE is enough to make it visible.
-        if holds_any(
-            state,
-            principal,
-            place.id(),
-            &view_privileges(view_priv.clone()),
-        )
-        .await?
+    for (place, held) in places.into_iter().zip(held) {
+        if held
             && (!upstream::enforced(state)
                 || upstream::allows(state, principal, Check::Read(place, &view_priv)).await?)
         {
